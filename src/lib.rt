@@ -1,0 +1,12 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Formally verified Noise Protocol Framework (rev. 34) and hybrid post-quantum PQNoise
+//! (X25519 + ML-KEM-768) built on `rattle-crypto`.
+
+pub use noise_cipher as cipher;
+pub use noise_handshake as handshake;
+pub use noise_pq as pq;
+pub use noise_symmetric as symmetric;
+
+mod vectors;
