@@ -1,0 +1,345 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Noise Protocol Framework (rev. 34) CipherState using ChaCha20-Poly1305.
+
+ghost { from native.List use get_or, length };
+ghost { from std.Bool use true, false };
+
+use crypto_aead::{open_in_place, seal_in_place};
+use crypto_ct::{zeroize, zeroize_16, zeroize_32};
+
+pub const KEY_LEN: usize = 32;
+pub const TAG_LEN: usize = 16;
+pub const MAX_MSG_LEN: usize = 65535;
+pub const MAX_NONCE: u64 = 0xffff_ffff_ffff_ffffu64;
+
+/// Encodes a 64-bit Noise nonce as 4 zero bytes followed by 8-byte little-endian `n`.
+pub fn encode_nonce(n: u64) -> [u8; 12]
+    ensures prefix { specs.HasNoiseNoncePrefix result }
+{
+    let le = n.to_le_bytes();
+    [
+        0, 0, 0, 0,
+        le[0], le[1], le[2], le[3],
+        le[4], le[5], le[6], le[7],
+    ]
+}
+
+/// Computes Noise `REKEY(k) = ENCRYPT(k, 2^64 - 1, "", zeros_32)[..32]` and zeroizes `old_key`.
+pub fn rekey_and_wipe(old_key: &mut [u8; 32]) -> [u8; 32]
+    ensures old_wiped { specs.AllZero old_key.new }
+{
+    let nonce = encode_nonce(MAX_NONCE);
+    let mut zeros = [0u8; 32];
+    let mut tag = seal_in_place(old_key, &nonce, &[], &mut zeros);
+    zeroize_16(&mut tag);
+    zeroize_32(old_key);
+    zeros
+}
+
+/// Noise rev. 34 CipherState holding a 256-bit ChaChaPoly key and strictly monotonic 64-bit nonce.
+#[derive(Drop)]
+pub struct CipherState {
+    pub k: [u8; 32],
+    pub n: u64,
+    pub has_key: bool,
+}
+
+impl CipherState {
+    /// Creates an unkeyed CipherState (`has_key = false`, `n = 0`, zero key).
+    pub fn empty() -> CipherState
+        ensures { (result.n ≡ 0) × (result.has_key ≡ false) × (specs.AllZero result.k) }
+    {
+        let mut k = [0u8; 32];
+        zeroize_32(&mut k);
+        CipherState {
+            k,
+            n: 0,
+            has_key: false,
+        }
+    }
+
+    /// Creates a keyed CipherState with `n = 0`.
+    pub fn new(key: &[u8; 32]) -> CipherState
+        ensures { (result.n ≡ 0) × (result.has_key ≡ true) }
+    {
+        CipherState {
+            k: *key,
+            n: 0,
+            has_key: true,
+        }
+    }
+
+    /// Installs a new 32-byte key and resets `n = 0`.
+    pub fn initialize_key(&mut self, key: &[u8; 32])
+        ensures { (self.new.n ≡ 0) × (self.new.has_key ≡ true) }
+    {
+        self.k = *key;
+        self.n = 0;
+        self.has_key = true;
+    }
+
+    /// Returns whether this CipherState currently holds a key.
+    pub fn has_key(&self) -> bool
+        ensures { result ≡ self.now.has_key }
+    {
+        self.has_key
+    }
+
+    /// Sets the 64-bit nonce counter directly (for Noise `SetNonce` and boundary tests).
+    pub fn set_nonce(&mut self, nonce: u64)
+        ensures { (self.new.n ≡ nonce) × (self.new.has_key ≡ self.old.has_key) }
+    {
+        self.n = nonce;
+    }
+
+    /// Zeroizes key material and clears `has_key` and `n`.
+    pub fn wipe(&mut self)
+        ensures { (specs.AllZero self.new.k) × (self.new.has_key ≡ false) × (self.new.n ≡ 0) }
+    {
+        zeroize_32(&mut self.k);
+        self.n = 0;
+        self.has_key = false;
+    }
+
+    /// Noise `EncryptWithAd(ad, plaintext)` into `out`.
+    /// Rejects `n == u64::MAX`, oversized Noise frames (`> 65535`), or short output buffers.
+    pub fn encrypt_with_ad(
+        &mut self,
+        ad: &[u8],
+        plaintext: &[u8],
+        out: &mut [u8],
+    ) -> (bool, usize)
+        ensures out_len { length out.new ≡ length out.old }
+        ensures key_flag_kept { self.new.has_key ≡ self.old.has_key }
+        ensures max_nonce_refused {
+            (self.old.has_key ≡ true)
+                → (self.old.n ≡ 18446744073709551615)
+                → (result.0 ≡ false) × (self.new.n ≡ self.old.n)
+        }
+        ensures nonce_strictly_monotonic {
+            (self.old.has_key ≡ true)
+                → (result.0 ≡ true)
+                → (self.old.n < 18446744073709551615) × (self.new.n ≡ self.old.n + 1)
+        }
+        ensures fail_preserves_nonce { result.0 ≡ false → self.new.n ≡ self.old.n }
+        ensures frame_bound {
+            result.0 ≡ true → (result.1 ≤ 65535) × (result.1 ≤ length out.new)
+        }
+        ensures keyed_len {
+            (self.old.has_key ≡ true)
+                → (result.0 ≡ true)
+                → (result.1 ≡ length plaintext.now + 16)
+        }
+        ensures plain_len {
+            (self.old.has_key ≡ false)
+                → (result.0 ≡ true)
+                → (result.1 ≡ length plaintext.now) × (self.new.n ≡ self.old.n)
+        }
+    {
+        let pt_len = plaintext.len();
+        if !self.has_key {
+            if pt_len > MAX_MSG_LEN || out.len() < pt_len {
+                return (false, 0);
+            }
+            let mut i: usize = 0;
+            'copy_plain: while i < pt_len {
+                out[i] = plaintext[i];
+                i += 1;
+            }
+            return (true, pt_len);
+        }
+
+        if self.n == MAX_NONCE {
+            return (false, 0);
+        }
+        if pt_len > MAX_MSG_LEN - TAG_LEN {
+            return (false, 0);
+        }
+        let ct_len = pt_len + TAG_LEN;
+        if out.len() < ct_len {
+            return (false, 0);
+        }
+
+        let mut i: usize = 0;
+        'copy_pt: while i < pt_len {
+            out[i] = plaintext[i];
+            i += 1;
+        }
+
+        let nonce = encode_nonce(self.n);
+        let tag = seal_in_place(&self.k, &nonce, ad, &mut out[0..pt_len]);
+
+        let mut j: usize = 0;
+        'copy_tag: while j < TAG_LEN {
+            out[pt_len + j] = tag[j];
+            j += 1;
+        }
+
+        self.n += 1;
+        (true, ct_len)
+    }
+
+    /// Noise `DecryptWithAd(ad, ciphertext)` into `out`.
+    /// On authentication, nonce-exhaustion, or framing failure, zeroizes `out` and leaves `n` unchanged.
+    pub fn decrypt_with_ad(
+        &mut self,
+        ad: &[u8],
+        ciphertext: &[u8],
+        out: &mut [u8],
+    ) -> (bool, usize)
+        ensures out_len { length out.new ≡ length out.old }
+        ensures key_flag_kept { self.new.has_key ≡ self.old.has_key }
+        ensures fail_zeroed { result.0 ≡ false → specs.AllZero out.new }
+        ensures max_nonce_refused {
+            (self.old.has_key ≡ true)
+                → (self.old.n ≡ 18446744073709551615)
+                → (result.0 ≡ false) × (self.new.n ≡ self.old.n)
+        }
+        ensures nonce_strictly_monotonic {
+            (self.old.has_key ≡ true)
+                → (result.0 ≡ true)
+                → (self.old.n < 18446744073709551615) × (self.new.n ≡ self.old.n + 1)
+        }
+        ensures fail_preserves_nonce { result.0 ≡ false → self.new.n ≡ self.old.n }
+        ensures keyed_len {
+            (self.old.has_key ≡ true)
+                → (result.0 ≡ true)
+                → (16 ≤ length ciphertext.now)
+                    × (result.1 + 16 ≡ length ciphertext.now)
+                    × (result.1 ≤ length out.new)
+        }
+        ensures plain_len {
+            (self.old.has_key ≡ false)
+                → (result.0 ≡ true)
+                → (result.1 ≡ length ciphertext.now)
+                    × (result.1 ≤ length out.new)
+                    × (self.new.n ≡ self.old.n)
+        }
+    {
+        let ct_len = ciphertext.len();
+        if !self.has_key {
+            if ct_len > MAX_MSG_LEN || out.len() < ct_len {
+                zeroize(out);
+                return (false, 0);
+            }
+            let mut i: usize = 0;
+            'copy_plain_dec: while i < ct_len {
+                out[i] = ciphertext[i];
+                i += 1;
+            }
+            return (true, ct_len);
+        }
+
+        if self.n == MAX_NONCE || ct_len < TAG_LEN || ct_len > MAX_MSG_LEN {
+            zeroize(out);
+            return (false, 0);
+        }
+
+        let pt_len = ct_len - TAG_LEN;
+        if out.len() < pt_len {
+            zeroize(out);
+            return (false, 0);
+        }
+
+        let mut i: usize = 0;
+        'copy_ct: while i < pt_len {
+            out[i] = ciphertext[i];
+            i += 1;
+        }
+
+        let mut tag = [0u8; 16];
+        let mut j: usize = 0;
+        'copy_tag_dec: while j < TAG_LEN {
+            tag[j] = ciphertext[pt_len + j];
+            j += 1;
+        }
+
+        let nonce = encode_nonce(self.n);
+        if !open_in_place(&self.k, &nonce, ad, &mut out[0..pt_len], &tag) {
+            zeroize(out);
+            return (false, 0);
+        }
+
+        self.n += 1;
+        (true, pt_len)
+    }
+
+    /// Noise `Rekey()`: replaces `k` with `ENCRYPT(k, 2^64 - 1, "", zeros_32)[..32]` and wipes old key material.
+    pub fn rekey(&mut self) -> bool
+        ensures {
+            (self.old.has_key ≡ false → (result ≡ false) × (self.new.has_key ≡ false))
+                × (self.old.has_key ≡ true → (result ≡ true) × (self.new.has_key ≡ true))
+                × (self.new.n ≡ self.old.n)
+        }
+    {
+        if !self.has_key {
+            return false;
+        }
+        let mut next = rekey_and_wipe(&mut self.k);
+        self.k = next;
+        zeroize_32(&mut next);
+        true
+    }
+}
+
+#[test]
+#[partial]
+fn test_cipher_state_nonce_rekey_and_zeroization() {
+    let key = [0x42u8; 32];
+    let mut tx = CipherState::new(&key);
+    let mut rx = CipherState::new(&key);
+
+    let msg = b"noise cipher state test payload";
+    let ad = b"associated-data";
+    let mut ct = [0u8; 64];
+    let mut pt = [0u8; 64];
+
+    let (ok_enc, ct_len) = tx.encrypt_with_ad(ad, msg, &mut ct);
+    assert!(ok_enc && ct_len == msg.len() + 16 && tx.n == 1);
+
+    let (ok_dec, pt_len) = rx.decrypt_with_ad(ad, &ct[0..ct_len], &mut pt);
+    assert!(ok_dec && pt_len == msg.len() && rx.n == 1);
+    assert!(pt[0..pt_len] == *msg);
+
+    // Tampered ciphertext must fail, leave rx.n unchanged, and zeroize entire output buffer
+    let mut bad_ct = ct;
+    bad_ct[0] ^= 0x01;
+    let mut dirty = [0xaau8; 64];
+    let (ok_bad, bad_len) = rx.decrypt_with_ad(ad, &bad_ct[0..ct_len], &mut dirty);
+    assert!(!ok_bad && bad_len == 0 && rx.n == 1);
+    let mut i: usize = 0;
+    while i < 64 {
+        assert!(dirty[i] == 0);
+        i += 1;
+    }
+
+    // Rekey preserves nonce and derives matching keys on both peers
+    assert!(tx.rekey() && rx.rekey());
+    assert!(tx.k == rx.k && tx.k != key && tx.n == 1 && rx.n == 1);
+
+    let (ok_enc2, ct_len2) = tx.encrypt_with_ad(ad, msg, &mut ct);
+    assert!(ok_enc2 && tx.n == 2);
+    let (ok_dec2, pt_len2) = rx.decrypt_with_ad(ad, &ct[0..ct_len2], &mut pt);
+    assert!(ok_dec2 && pt_len2 == msg.len() && rx.n == 2);
+    assert!(pt[0..pt_len2] == *msg);
+
+    // Nonce boundary: u64::MAX - 1 succeeds once and reaches u64::MAX; u64::MAX is refused
+    tx.set_nonce(MAX_NONCE - 1);
+    rx.set_nonce(MAX_NONCE - 1);
+    let (ok_last, last_len) = tx.encrypt_with_ad(ad, msg, &mut ct);
+    assert!(ok_last && tx.n == MAX_NONCE);
+    let (ok_last_d, last_pt_len) = rx.decrypt_with_ad(ad, &ct[0..last_len], &mut pt);
+    assert!(ok_last_d && last_pt_len == msg.len() && rx.n == MAX_NONCE);
+
+    let (ok_over, _) = tx.encrypt_with_ad(ad, msg, &mut ct);
+    assert!(!ok_over && tx.n == MAX_NONCE);
+    let mut dirty2 = [0x55u8; 64];
+    let (ok_over_d, _) = rx.decrypt_with_ad(ad, &ct[0..last_len], &mut dirty2);
+    assert!(!ok_over_d && rx.n == MAX_NONCE && dirty2[0] == 0 && dirty2[63] == 0);
+
+    // Wipe zeroizes key
+    tx.wipe();
+    assert!(!tx.has_key() && tx.n == 0 && tx.k == [0u8; 32]);
+}

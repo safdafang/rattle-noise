@@ -1,0 +1,49 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌
+from Rattle.noise_cipher.crate.given use
+    impl-CipherState-decrypt_with_ad-given, impl-CipherState-encrypt_with_ad-given
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub impl-CipherState-encrypt_with_ad {𝓁} : impl-CipherState-encrypt_with_ad-given {𝓁, _}
+impl-CipherState-encrypt_with_ad = record {
+  copy_plain = λ now.
+      (now.i ≤ now.pt_len)
+      × (now.pt_len ≤ length now.out.old)
+      × (length now.out.old ≡ length now.args.out.old);
+  copy_plain-measure = λ now. now.pt_len - now.i;
+  copy_pt = λ now.
+      (now.i ≤ now.pt_len)
+      × (now.pt_len + 16 ≤ length now.out.old)
+      × (length now.out.old ≡ length now.args.out.old);
+  copy_pt-measure = λ now. now.pt_len - now.i;
+  copy_tag = λ now.
+      (now.j ≤ 16)
+      × (now.pt_len + 16 ≤ length now.out.old)
+      × (length now.tag ≡ 16)
+      × (length now.out.old ≡ length now.args.out.old);
+  copy_tag-measure = λ now. 16 - now.j;
+}
+
+abbrev pub impl-CipherState-decrypt_with_ad {𝓁} : impl-CipherState-decrypt_with_ad-given {𝓁, _}
+impl-CipherState-decrypt_with_ad = record {
+  copy_plain_dec = λ now.
+      (now.i ≤ now.ct_len)
+      × (now.ct_len ≤ length now.out.old)
+      × (length now.out.old ≡ length now.args.out.old);
+  copy_plain_dec-measure = λ now. now.ct_len - now.i;
+  copy_ct = λ now.
+      (now.i ≤ now.pt_len)
+      × (now.pt_len + 16 ≡ now.ct_len)
+      × (now.pt_len ≤ length now.out.old)
+      × (length now.out.old ≡ length now.args.out.old);
+  copy_ct-measure = λ now. now.pt_len - now.i;
+  copy_tag_dec = λ now.
+      (now.j ≤ 16)
+      × (now.pt_len + 16 ≡ now.ct_len)
+      × (length now.tag ≡ 16)
+      × (length now.out.old ≡ length now.args.out.old);
+  copy_tag_dec-measure = λ now. 16 - now.j;
+}

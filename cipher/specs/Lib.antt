@@ -1,0 +1,38 @@
+-- Formal specifications for Noise Protocol Framework rev. 34 CipherState.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+pub from Rattle.crypto_aead.specs use IsXorStream, aead_round_trip
+pub from Rattle.crypto_ct.specs use AllZero, BytesEq
+from native.List use get_or, length
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub KEY_LEN : ℕ
+KEY_LEN = 32
+
+abbrev pub TAG_LEN : ℕ
+TAG_LEN = 16
+
+abbrev pub MAX_MSG_LEN : ℕ
+MAX_MSG_LEN = 65535
+
+abbrev pub MAX_NONCE : ℕ
+MAX_NONCE = 18446744073709551615
+
+-- Noise ChaChaPoly nonce has 4 leading zero bytes followed by 8-byte little-endian counter.
+abbrev pub HasNoiseNoncePrefix : List ℕ → Type 0
+HasNoiseNoncePrefix nonce =
+    (length nonce ≡ 12)
+    × (get_or nonce 0 0 ≡ 0)
+    × (get_or nonce 1 0 ≡ 0)
+    × (get_or nonce 2 0 ≡ 0)
+    × (get_or nonce 3 0 ≡ 0)
+
+-- Strict nonce monotonicity prevents reuse across any chain of successful operations.
+pub strict_monotonic_no_reuse : (n0 n1 n2 : ℕ)
+    → n1 ≡ n0 + 1
+    → n2 ≡ n1 + 1
+    → ¬ (n0 ≡ n1) × ¬ (n1 ≡ n2) × ¬ (n0 ≡ n2)
+strict_monotonic_no_reuse n0 n1 n2 h01 h12 =
+    (λ eq. omega only (h01, eq), λ eq. omega only (h12, eq), λ eq. omega only (h01, h12, eq))
