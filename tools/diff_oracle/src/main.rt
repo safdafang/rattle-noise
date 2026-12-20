@@ -1,0 +1,587 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Line-oriented differential test oracle exposing Noise rev. 34 and PQNoise over stdin/stdout.
+
+use std::io::{self, BufRead, Write};
+use std::string::String;
+use std::vec::Vec;
+
+use crypto_mlkem::DK_LEN;
+use crypto_x25519::public_key;
+use rattle_noise::cipher::{CipherState, MAX_NONCE};
+use rattle_noise::handshake::{
+    HandshakeState, ROLE_INITIATOR, ROLE_RESPONDER, pattern_msg_count,
+};
+use rattle_noise::pq::{PQ_PATTERN_XX, PqHandshakeState};
+use rattle_noise::symmetric::hash_len;
+
+#[partial]
+fn hex_val(b: u8) -> u8 {
+    if b >= b'0' && b <= b'9' {
+        b - b'0'
+    } else if b >= b'a' && b <= b'f' {
+        b - b'a' + 10
+    } else if b >= b'A' && b <= b'F' {
+        b - b'A' + 10
+    } else {
+        0
+    }
+}
+
+#[partial]
+fn decode_hex(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let len = s.len();
+    let mut i: usize = 0;
+    while i < len && len - i >= 2 {
+        let hi = hex_val(s[i]);
+        let lo = hex_val(s[i + 1]);
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    out
+}
+
+#[partial]
+fn decode_hex_32(s: &[u8]) -> [u8; 32] {
+    let v = decode_hex(s);
+    let mut out = [0u8; 32];
+    let n = if v.len() < 32 { v.len() } else { 32 };
+    let mut i: usize = 0;
+    while i < n {
+        out[i] = v[i];
+        i += 1;
+    }
+    out
+}
+
+#[partial]
+fn encode_hex(bytes: &[u8]) -> String {
+    let hex_chars = b"0123456789abcdef";
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        out.push(hex_chars[((b >> 4) & 0x0f) as usize] as char);
+        out.push(hex_chars[(b & 0x0f) as usize] as char);
+        i += 1;
+    }
+    out
+}
+
+#[partial]
+fn parse_usize(s: &[u8]) -> usize {
+    let mut acc: usize = 0;
+    let mut i: usize = 0;
+    while i < s.len() {
+        let b = s[i];
+        if b >= b'0' && b <= b'9' {
+            acc = acc.wrapping_mul(10).wrapping_add((b - b'0') as usize);
+        }
+        i += 1;
+    }
+    acc
+}
+
+#[partial]
+fn parse_u8(s: &[u8]) -> u8 {
+    (parse_usize(s) & 0xff) as u8
+}
+
+#[partial]
+fn split_fields(line: &[u8]) -> Vec<Vec<u8>> {
+    let mut parts = Vec::new();
+    let len = line.len();
+    let mut i: usize = 0;
+    while i < len {
+        while i < len
+            && (line[i] == b' ' || line[i] == b'\t' || line[i] == b'\r' || line[i] == b'\n')
+        {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let mut tok = Vec::new();
+        while i < len
+            && line[i] != b' '
+            && line[i] != b'\t'
+            && line[i] != b'\r'
+            && line[i] != b'\n'
+        {
+            tok.push(line[i]);
+            i += 1;
+        }
+        parts.push(tok);
+    }
+    parts
+}
+
+#[partial]
+fn decode_opt_hex(field: &[u8]) -> Vec<u8> {
+    if field.len() == 1 && field[0] == b'-' {
+        Vec::new()
+    } else {
+        decode_hex(field)
+    }
+}
+
+#[partial]
+fn is_all_zero(buf: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < buf.len() {
+        if buf[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[partial]
+fn handle_session(f: &Vec<Vec<u8>>) -> String {
+    if f.len() < 15 {
+        return String::from("ERR args");
+    }
+    let pattern = parse_u8(f[1].as_slice());
+    let hash_alg = parse_u8(f[2].as_slice());
+    let prologue = decode_opt_hex(f[3].as_slice());
+    let init_s = decode_hex_32(f[4].as_slice());
+    let init_e = decode_hex_32(f[5].as_slice());
+    let resp_s = decode_hex_32(f[6].as_slice());
+    let resp_e = decode_hex_32(f[7].as_slice());
+    let psk = decode_hex_32(f[8].as_slice());
+    let p0 = decode_opt_hex(f[9].as_slice());
+    let p1 = decode_opt_hex(f[10].as_slice());
+    let p2 = decode_opt_hex(f[11].as_slice());
+    let t0 = decode_opt_hex(f[12].as_slice());
+    let t1 = decode_opt_hex(f[13].as_slice());
+    let do_rekey = parse_usize(f[14].as_slice()) != 0;
+
+    let init_s_pub = public_key(&init_s);
+    let resp_s_pub = public_key(&resp_s);
+
+    let (ok_i, mut init) = HandshakeState::new(
+        pattern, hash_alg, ROLE_INITIATOR, prologue.as_slice(),
+        &init_s, true, &init_e, true, &resp_s_pub, true, &psk, true,
+    );
+    let (ok_r, mut resp) = HandshakeState::new(
+        pattern, hash_alg, ROLE_RESPONDER, prologue.as_slice(),
+        &resp_s, true, &resp_e, true, &init_s_pub, true, &psk, true,
+    );
+    if !ok_i || !ok_r {
+        return String::from("ERR init");
+    }
+
+    let mut wire = [0u8; 4096];
+    let mut pt = [0u8; 4096];
+
+    let (ok0_w, len0) = init.write_message(p0.as_slice(), &mut wire);
+    if !ok0_w {
+        return String::from("ERR w0");
+    }
+    let c0_hex = encode_hex(&wire[0..len0]);
+    let (ok0_r, pt0) = resp.read_message(&wire[0..len0], &mut pt);
+    if !ok0_r || pt0 != p0.len() || pt[0..pt0] != *p0.as_slice() {
+        return String::from("ERR r0");
+    }
+
+    let (ok1_w, len1) = resp.write_message(p1.as_slice(), &mut wire);
+    if !ok1_w {
+        return String::from("ERR w1");
+    }
+    let c1_hex = encode_hex(&wire[0..len1]);
+    let (ok1_r, pt1) = init.read_message(&wire[0..len1], &mut pt);
+    if !ok1_r || pt1 != p1.len() || pt[0..pt1] != *p1.as_slice() {
+        return String::from("ERR r1");
+    }
+
+    let hs_msgs = pattern_msg_count(pattern);
+    let mut c2_hex = String::from("-");
+    if hs_msgs == 3 {
+        let (ok2_w, len2) = init.write_message(p2.as_slice(), &mut wire);
+        if !ok2_w {
+            return String::from("ERR w2");
+        }
+        c2_hex = encode_hex(&wire[0..len2]);
+        let (ok2_r, pt2) = resp.read_message(&wire[0..len2], &mut pt);
+        if !ok2_r || pt2 != p2.len() || pt[0..pt2] != *p2.as_slice() {
+            return String::from("ERR r2");
+        }
+    }
+
+    let (ok_ti, mut ti) = init.try_into_transport();
+    let (ok_tr, mut tr) = resp.try_into_transport();
+    if !ok_ti || !ok_tr {
+        return String::from("ERR split");
+    }
+    if !is_all_zero(&init.e_priv) || !is_all_zero(&init.symmetric.ck)
+        || !is_all_zero(&resp.e_priv) || !is_all_zero(&resp.symmetric.ck)
+    {
+        return String::from("ERR wipe");
+    }
+
+    let hlen = hash_len(hash_alg);
+    let hi = ti.get_handshake_hash();
+    let hr = tr.get_handshake_hash();
+    if hi[0..hlen] != hr[0..hlen] {
+        return String::from("ERR hhash");
+    }
+    let hh_hex = encode_hex(&hi[0..hlen]);
+
+    let (ok_t0w, t0_len) = ti.write_message(t0.as_slice(), &mut wire);
+    if !ok_t0w {
+        return String::from("ERR tw0");
+    }
+    let tc0_hex = encode_hex(&wire[0..t0_len]);
+    let (ok_t0r, t0_pt) = tr.read_message(&wire[0..t0_len], &mut pt);
+    if !ok_t0r || t0_pt != t0.len() || pt[0..t0_pt] != *t0.as_slice() {
+        return String::from("ERR tr0");
+    }
+
+    if do_rekey {
+        if !ti.rekey_send() || !tr.rekey_recv() || !tr.rekey_send() || !ti.rekey_recv() {
+            return String::from("ERR rekey");
+        }
+    }
+
+    let (ok_t1w, t1_len) = tr.write_message(t1.as_slice(), &mut wire);
+    if !ok_t1w {
+        return String::from("ERR tw1");
+    }
+    let tc1_hex = encode_hex(&wire[0..t1_len]);
+    let (ok_t1r, t1_pt) = ti.read_message(&wire[0..t1_len], &mut pt);
+    if !ok_t1r || t1_pt != t1.len() || pt[0..t1_pt] != *t1.as_slice() {
+        return String::from("ERR tr1");
+    }
+
+    let mut out = String::from("OK ");
+    out.push_str(hh_hex.as_str());
+    out.push(' ');
+    out.push_str(c0_hex.as_str());
+    out.push(' ');
+    out.push_str(c1_hex.as_str());
+    out.push(' ');
+    out.push_str(c2_hex.as_str());
+    out.push(' ');
+    out.push_str(tc0_hex.as_str());
+    out.push(' ');
+    out.push_str(tc1_hex.as_str());
+    out
+}
+
+#[partial]
+fn handle_tamper(f: &Vec<Vec<u8>>) -> String {
+    if f.len() < 10 {
+        return String::from("ERR args");
+    }
+    let pattern = parse_u8(f[1].as_slice());
+    let hash_alg = parse_u8(f[2].as_slice());
+    let init_s = decode_hex_32(f[3].as_slice());
+    let init_e = decode_hex_32(f[4].as_slice());
+    let resp_s = decode_hex_32(f[5].as_slice());
+    let resp_e = decode_hex_32(f[6].as_slice());
+    let psk = decode_hex_32(f[7].as_slice());
+    let payload = decode_opt_hex(f[8].as_slice());
+    let flip_idx = parse_usize(f[9].as_slice());
+
+    let init_s_pub = public_key(&init_s);
+    let resp_s_pub = public_key(&resp_s);
+    let (ok_i, mut init) = HandshakeState::new(
+        pattern, hash_alg, ROLE_INITIATOR, b"tamper",
+        &init_s, true, &init_e, true, &resp_s_pub, true, &psk, true,
+    );
+    let (ok_r, mut resp) = HandshakeState::new(
+        pattern, hash_alg, ROLE_RESPONDER, b"tamper",
+        &resp_s, true, &resp_e, true, &init_s_pub, true, &psk, true,
+    );
+    if !ok_i || !ok_r {
+        return String::from("ERR init");
+    }
+
+    let mut wire = [0u8; 4096];
+    let mut pt = [0u8; 4096];
+    let (ok0_w, l0) = init.write_message(&[], &mut wire);
+    if !ok0_w {
+        return String::from("ERR hs0w");
+    }
+    let (ok0, _) = resp.read_message(&wire[0..l0], &mut pt);
+    if !ok0 {
+        return String::from("ERR hs0r");
+    }
+    let (ok1_w, l1) = resp.write_message(&[], &mut wire);
+    if !ok1_w {
+        return String::from("ERR hs1w");
+    }
+    let (ok1, _) = init.read_message(&wire[0..l1], &mut pt);
+    if !ok1 {
+        return String::from("ERR hs1r");
+    }
+    if pattern_msg_count(pattern) == 3 {
+        let (ok2_w, l2) = init.write_message(&[], &mut wire);
+        if !ok2_w {
+            return String::from("ERR hs2w");
+        }
+        let (ok2, _) = resp.read_message(&wire[0..l2], &mut pt);
+        if !ok2 {
+            return String::from("ERR hs2r");
+        }
+    }
+    let (ok_ti, mut ti) = init.try_into_transport();
+    let (ok_tr, mut tr) = resp.try_into_transport();
+    if !ok_ti || !ok_tr {
+        return String::from("ERR split");
+    }
+
+    let (ok_w, ct_len) = ti.write_message(payload.as_slice(), &mut wire);
+    if !ok_w || ct_len == 0 {
+        return String::from("ERR tw");
+    }
+
+    let mut bad = [0u8; 4096];
+    let mut i: usize = 0;
+    while i < ct_len {
+        bad[i] = wire[i];
+        i += 1;
+    }
+    let pos = flip_idx % ct_len;
+    bad[pos] ^= 0x01;
+
+    let mut dirty = [0xaau8; 512];
+    let (ok_bad, bad_len) = tr.read_message(&bad[0..ct_len], &mut dirty);
+    if ok_bad || bad_len != 0 || tr.recv.n != 0 || !is_all_zero(&dirty) {
+        return String::from("ERR tamper_accepted");
+    }
+
+    let (ok_good, good_len) = tr.read_message(&wire[0..ct_len], &mut pt);
+    if !ok_good || good_len != payload.len() || pt[0..good_len] != *payload.as_slice() || tr.recv.n != 1 {
+        return String::from("ERR recover");
+    }
+
+    String::from("OK")
+}
+
+#[partial]
+fn handle_nonce_boundary(f: &Vec<Vec<u8>>) -> String {
+    if f.len() < 4 {
+        return String::from("ERR args");
+    }
+    let key = decode_hex_32(f[1].as_slice());
+    let ad = decode_opt_hex(f[2].as_slice());
+    let pt = decode_opt_hex(f[3].as_slice());
+
+    let mut tx = CipherState::new(&key);
+    let mut rx = CipherState::new(&key);
+    tx.set_nonce(MAX_NONCE - 1);
+    rx.set_nonce(MAX_NONCE - 1);
+
+    let mut ct = [0u8; 2048];
+    let mut dec = [0u8; 2048];
+
+    let (ok_e, ct_len) = tx.encrypt_with_ad(ad.as_slice(), pt.as_slice(), &mut ct);
+    if !ok_e || tx.n != MAX_NONCE {
+        return String::from("ERR max_minus_1_enc");
+    }
+    let (ok_d, pt_len) = rx.decrypt_with_ad(ad.as_slice(), &ct[0..ct_len], &mut dec);
+    if !ok_d || rx.n != MAX_NONCE || pt_len != pt.len() || dec[0..pt_len] != *pt.as_slice() {
+        return String::from("ERR max_minus_1_dec");
+    }
+
+    let (ok_e2, _) = tx.encrypt_with_ad(ad.as_slice(), pt.as_slice(), &mut ct);
+    if ok_e2 || tx.n != MAX_NONCE {
+        return String::from("ERR max_not_refused_enc");
+    }
+    let mut dirty = [0x77u8; 256];
+    let (ok_d2, _) = rx.decrypt_with_ad(ad.as_slice(), &ct[0..ct_len], &mut dirty);
+    if ok_d2 || rx.n != MAX_NONCE || !is_all_zero(&dirty) {
+        return String::from("ERR max_not_refused_dec");
+    }
+
+    let mut out = String::from("OK ");
+    out.push_str(encode_hex(&ct[0..ct_len]).as_str());
+    out
+}
+
+#[partial]
+fn handle_pq_session(f: &Vec<Vec<u8>>) -> String {
+    if f.len() < 17 {
+        return String::from("ERR args");
+    }
+    let pq_pat = parse_u8(f[1].as_slice());
+    let hash_alg = parse_u8(f[2].as_slice());
+    let prologue = decode_opt_hex(f[3].as_slice());
+    let init_s = decode_hex_32(f[4].as_slice());
+    let init_e = decode_hex_32(f[5].as_slice());
+    let resp_s = decode_hex_32(f[6].as_slice());
+    let resp_e = decode_hex_32(f[7].as_slice());
+    let d_seed = decode_hex_32(f[8].as_slice());
+    let z_seed = decode_hex_32(f[9].as_slice());
+    let m_seed = decode_hex_32(f[10].as_slice());
+    let p0 = decode_opt_hex(f[11].as_slice());
+    let p1 = decode_opt_hex(f[12].as_slice());
+    let p2 = decode_opt_hex(f[13].as_slice());
+    let t0 = decode_opt_hex(f[14].as_slice());
+    let t1 = decode_opt_hex(f[15].as_slice());
+    let do_rekey = parse_usize(f[16].as_slice()) != 0;
+
+    let (ok_i, mut init) = PqHandshakeState::new_initiator(
+        pq_pat, hash_alg, prologue.as_slice(), &init_s, true, &init_e, &d_seed, &z_seed,
+    );
+    let (ok_r, mut resp) = PqHandshakeState::new_responder(
+        pq_pat, hash_alg, prologue.as_slice(), &resp_s, true, &resp_e, &m_seed,
+    );
+    if !ok_i || !ok_r {
+        return String::from("ERR init");
+    }
+
+    let mut wire = [0u8; 4096];
+    let mut pt = [0u8; 4096];
+
+    let (ok0_w, len0) = init.write_message(p0.as_slice(), &mut wire);
+    if !ok0_w {
+        return String::from("ERR w0");
+    }
+    let (ok0_r, pt0) = resp.read_message(&wire[0..len0], &mut pt);
+    if !ok0_r || pt0 != p0.len() || pt[0..pt0] != *p0.as_slice() {
+        return String::from("ERR r0");
+    }
+
+    let (ok1_w, len1) = resp.write_message(p1.as_slice(), &mut wire);
+    if !ok1_w {
+        return String::from("ERR w1");
+    }
+
+    {
+        let (_, mut probe) = PqHandshakeState::new_initiator(
+            pq_pat, hash_alg, prologue.as_slice(), &init_s, true, &init_e, &d_seed, &z_seed,
+        );
+        let mut tmp_w = [0u8; 4096];
+        let _ = probe.write_message(p0.as_slice(), &mut tmp_w);
+        let mut bad_m1 = [0u8; 4096];
+        let mut j: usize = 0;
+        while j < len1 {
+            bad_m1[j] = wire[j];
+            j += 1;
+        }
+        bad_m1[48] ^= 0x40;
+        let mut dirty = [0xccu8; 256];
+        let (ok_bad, _) = probe.read_message(&bad_m1[0..len1], &mut dirty);
+        if ok_bad || !is_all_zero(&dirty) {
+            return String::from("ERR pq_tamper");
+        }
+    }
+
+    let (ok1_r, pt1) = init.read_message(&wire[0..len1], &mut pt);
+    if !ok1_r || pt1 != p1.len() || pt[0..pt1] != *p1.as_slice() {
+        return String::from("ERR r1");
+    }
+
+    if pq_pat == PQ_PATTERN_XX {
+        let (ok2_w, len2) = init.write_message(p2.as_slice(), &mut wire);
+        if !ok2_w {
+            return String::from("ERR w2");
+        }
+        let (ok2_r, pt2) = resp.read_message(&wire[0..len2], &mut pt);
+        if !ok2_r || pt2 != p2.len() || pt[0..pt2] != *p2.as_slice() {
+            return String::from("ERR r2");
+        }
+        if !init.has_rs || init.rs_pub != public_key(&resp_s)
+            || !resp.has_rs || resp.rs_pub != public_key(&init_s)
+        {
+            return String::from("ERR pq_static");
+        }
+    }
+
+    let (ok_ti, mut ti) = init.try_into_transport();
+    let (ok_tr, mut tr) = resp.try_into_transport();
+    if !ok_ti || !ok_tr {
+        return String::from("ERR split");
+    }
+    if !is_all_zero(&init.e_priv) || !is_all_zero(&init.kem_dk[0..DK_LEN]) || !is_all_zero(&init.symmetric.ck)
+        || !is_all_zero(&resp.e_priv) || !is_all_zero(&resp.kem_m) || !is_all_zero(&resp.symmetric.ck)
+    {
+        return String::from("ERR pq_wipe");
+    }
+
+    let hlen = hash_len(hash_alg);
+    let hi = ti.get_handshake_hash();
+    let hr = tr.get_handshake_hash();
+    if hi[0..hlen] != hr[0..hlen] {
+        return String::from("ERR hhash");
+    }
+    let hh_hex = encode_hex(&hi[0..hlen]);
+
+    let (ok_t0w, t0_len) = ti.write_message(t0.as_slice(), &mut wire);
+    if !ok_t0w {
+        return String::from("ERR tw0");
+    }
+    let tc0_hex = encode_hex(&wire[0..t0_len]);
+    let (ok_t0r, t0_pt) = tr.read_message(&wire[0..t0_len], &mut pt);
+    if !ok_t0r || t0_pt != t0.len() || pt[0..t0_pt] != *t0.as_slice() {
+        return String::from("ERR tr0");
+    }
+
+    if do_rekey {
+        if !ti.rekey_send() || !tr.rekey_recv() || !tr.rekey_send() || !ti.rekey_recv() {
+            return String::from("ERR rekey");
+        }
+    }
+
+    let (ok_t1w, t1_len) = tr.write_message(t1.as_slice(), &mut wire);
+    if !ok_t1w {
+        return String::from("ERR tw1");
+    }
+    let tc1_hex = encode_hex(&wire[0..t1_len]);
+    let (ok_t1r, t1_pt) = ti.read_message(&wire[0..t1_len], &mut pt);
+    if !ok_t1r || t1_pt != t1.len() || pt[0..t1_pt] != *t1.as_slice() {
+        return String::from("ERR tr1");
+    }
+
+    let mut out = String::from("OK ");
+    out.push_str(hh_hex.as_str());
+    out.push(' ');
+    out.push_str(tc0_hex.as_str());
+    out.push(' ');
+    out.push_str(tc1_hex.as_str());
+    out
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut reader = stdin.lock();
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = match reader.read_line(&mut line) {
+            Ok(k) => k,
+            Err(_) => break,
+        };
+        if n == 0 {
+            break;
+        }
+        let f = split_fields(line.as_bytes());
+        if f.len() == 0 {
+            continue;
+        }
+        let cmd = f[0].as_slice();
+        let resp = if cmd == b"SESSION" {
+            handle_session(&f)
+        } else if cmd == b"TAMPER" {
+            handle_tamper(&f)
+        } else if cmd == b"NONCE_BOUNDARY" {
+            handle_nonce_boundary(&f)
+        } else if cmd == b"PQ_SESSION" {
+            handle_pq_session(&f)
+        } else {
+            String::from("ERR unknown")
+        };
+        let _ = writeln!(out, "{}", resp);
+        let _ = out.flush();
+    }
+}

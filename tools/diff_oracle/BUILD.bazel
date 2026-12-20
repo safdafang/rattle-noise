@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+rattle_binary(
+    name = "noise_oracle",
+    o3 = True,
+    proofs = ["proofs/Lib.antt"],
+    deps = [
+        "@rattle//library/std",
+        "@rattle_crypto//mlkem:crypto_mlkem",
+        "@rattle_crypto//x25519:crypto_x25519",
+        "//:rattle_noise",
+    ],
+)
