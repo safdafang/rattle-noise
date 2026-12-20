@@ -1,0 +1,21 @@
+-- Formal specifications for hybrid post-quantum PQNoise (X25519 + ML-KEM-768).
+
+from Prim.Native.Nat use ℕ
+pub from Rattle.noise_handshake.specs use
+    AllZero, BytesEq, HASH_BLAKE3, HASH_SHA256, HASH_SHA512, IsReadTurn, IsWriteTurn, MAX_MSG_LEN,
+    MAX_NONCE, TAG_LEN, roles_exclusive_write, turns_disjoint
+
+abbrev pub PQ_PATTERN_NN : ℕ
+PQ_PATTERN_NN = 0
+
+abbrev pub PQ_PATTERN_XX : ℕ
+PQ_PATTERN_XX = 1
+
+abbrev pub MLKEM_EK_LEN : ℕ
+MLKEM_EK_LEN = 1184
+
+abbrev pub MLKEM_DK_LEN : ℕ
+MLKEM_DK_LEN = 2400
+
+abbrev pub MLKEM_CT_LEN : ℕ
+MLKEM_CT_LEN = 1088

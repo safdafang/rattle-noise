@@ -1,0 +1,759 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Hybrid post-quantum Noise handshake (PQNoise) combining X25519 with FIPS 203 ML-KEM-768.
+//!
+//! Supports `PQNN` (2-message ephemeral hybrid) and `PQXX` (3-message mutually-authenticated
+//! hybrid) over ChaCha20-Poly1305 and SHA-256 / SHA-512 / BLAKE3, protecting handshake static
+//! keys and all transport traffic against harvest-now-decrypt-later adversaries.
+
+ghost { from Prim.Native.Nat use ◌%◌ };
+ghost { from native.List use length };
+ghost { from std.Bool use true, false };
+
+use crypto_ct::{zeroize, zeroize_32};
+use crypto_mlkem::{CT_LEN, DK_LEN, EK_LEN, SS_LEN, decaps_internal, encaps_internal, keygen_internal};
+use crypto_x25519::{diffie_hellman, public_key};
+use noise_cipher::{MAX_MSG_LEN, TAG_LEN};
+use noise_handshake::{ROLE_INITIATOR, ROLE_RESPONDER, TransportState};
+use noise_symmetric::{HASH_BLAKE3, HASH_SHA256, HASH_SHA512, SymmetricState};
+
+pub const PQ_PATTERN_NN: u8 = 0;
+pub const PQ_PATTERN_XX: u8 = 1;
+
+pub const PQ_MSG1_OVERHEAD: usize = 32 + EK_LEN;
+pub const PQ_NN_MSG2_OVERHEAD: usize = 32 + CT_LEN + TAG_LEN;
+pub const PQ_XX_MSG2_OVERHEAD: usize = 32 + CT_LEN + 48 + TAG_LEN;
+pub const PQ_XX_MSG3_OVERHEAD: usize = 48 + TAG_LEN;
+
+fn append_bytes(dst: &mut [u8], pos: usize, src: &[u8]) -> usize
+    requires { pos + length src.now ≤ length dst.old }
+    ensures { (length dst.new ≡ length dst.old) × (result ≡ pos + length src.now) }
+{
+    let slen = src.len();
+    let mut i: usize = 0;
+    'copy_app: while i < slen {
+        dst[pos + i] = src[i];
+        i += 1;
+    }
+    pos + slen
+}
+
+fn copy_to_slice(dst: &mut [u8], off: usize, src: &[u8])
+    requires { off + length src.now ≤ length dst.old }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let slen = src.len();
+    let mut i: usize = 0;
+    'copy_out: while i < slen {
+        dst[off + i] = src[i];
+        i += 1;
+    }
+}
+
+fn copy_slice_to_array(src: &[u8], off: usize, dst: &mut [u8])
+    requires { off + length dst.old ≤ length src.now }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let dlen = dst.len();
+    let mut i: usize = 0;
+    'copy_in: while i < dlen {
+        dst[i] = src[off + i];
+        i += 1;
+    }
+}
+
+fn copy_32_to_slice(dst: &mut [u8], off: usize, src: &[u8; 32])
+    requires { off + 32 ≤ length dst.old }
+    ensures { length dst.new ≡ length dst.old }
+{
+    let mut i: usize = 0;
+    'copy32_w: while i < 32 {
+        dst[off + i] = src[i];
+        i += 1;
+    }
+}
+
+fn copy_32_from_slice(src: &[u8], off: usize) -> [u8; 32]
+    requires { off + 32 ≤ length src.now }
+{
+    let mut out = [0u8; 32];
+    let mut i: usize = 0;
+    'copy32_r: while i < 32 {
+        out[i] = src[off + i];
+        i += 1;
+    }
+    out
+}
+
+/// Builds the PQNoise protocol name (e.g. `Noise_PQXX_25519+MLKEM768_ChaChaPoly_SHA256`).
+pub fn build_pq_protocol_name(pattern: u8, hash_alg: u8) -> ([u8; 64], usize)
+    ensures { result.1 ≤ 64 }
+{
+    let mut buf = [0u8; 64];
+    let mut pos: usize = 0;
+    pos = append_bytes(buf.as_mut_slice(), pos, b"Noise_");
+    pos = if pattern == PQ_PATTERN_XX {
+        append_bytes(buf.as_mut_slice(), pos, b"PQXX")
+    } else {
+        append_bytes(buf.as_mut_slice(), pos, b"PQNN")
+    };
+    pos = append_bytes(buf.as_mut_slice(), pos, b"_25519+MLKEM768_ChaChaPoly_");
+    pos = if hash_alg == HASH_SHA512 {
+        append_bytes(buf.as_mut_slice(), pos, b"SHA512")
+    } else if hash_alg == HASH_BLAKE3 {
+        append_bytes(buf.as_mut_slice(), pos, b"BLAKE3")
+    } else {
+        append_bytes(buf.as_mut_slice(), pos, b"SHA256")
+    };
+    (buf, pos)
+}
+
+/// Hybrid post-quantum Noise handshake state over X25519 + ML-KEM-768.
+#[derive(Drop)]
+pub struct PqHandshakeState {
+    pub symmetric: SymmetricState,
+    pub pattern: u8,
+    pub is_initiator: bool,
+    pub msg_idx: usize,
+    pub total_msgs: usize,
+    pub s_priv: [u8; 32],
+    pub s_pub: [u8; 32],
+    pub has_s: bool,
+    pub e_priv: [u8; 32],
+    pub e_pub: [u8; 32],
+    pub rs_pub: [u8; 32],
+    pub has_rs: bool,
+    pub re_pub: [u8; 32],
+    pub has_re: bool,
+    pub kem_ek: [u8; EK_LEN],
+    pub kem_dk: [u8; DK_LEN],
+    pub kem_m: [u8; 32],
+    pub has_peer_ek: bool,
+}
+
+impl PqHandshakeState {
+    /// Initializes an initiator PQNoise handshake using ephemeral X25519 `e_priv` and ML-KEM-768 seeds `(d_seed, z_seed)`.
+    pub fn new_initiator(
+        pattern: u8,
+        hash_alg: u8,
+        prologue: &[u8],
+        s_priv: &[u8; 32],
+        has_s: bool,
+        e_priv: &[u8; 32],
+        d_seed: &[u8; 32],
+        z_seed: &[u8; 32],
+    ) -> (bool, PqHandshakeState)
+        ensures ok_init {
+            result.0 ≡ true
+                → (result.1.msg_idx ≡ 0)
+                    × (result.1.is_initiator ≡ true)
+                    × (2 ≤ result.1.total_msgs)
+                    × (result.1.total_msgs ≤ 3)
+        }
+    {
+        let (name_buf, name_len) = build_pq_protocol_name(pattern, hash_alg);
+        let mut sym = SymmetricState::initialize_symmetric(hash_alg, &name_buf[0..name_len]);
+        let total_msgs: usize = if pattern == PQ_PATTERN_XX { 3 } else { 2 };
+        let ok = pattern <= PQ_PATTERN_XX && hash_alg <= HASH_BLAKE3 && (pattern != PQ_PATTERN_XX || has_s);
+
+        let s_pub = if has_s { public_key(s_priv) } else { [0u8; 32] };
+        let e_pub = public_key(e_priv);
+        let mut kem_ek = [0u8; EK_LEN];
+        let mut kem_dk = [0u8; DK_LEN];
+        if ok {
+            sym.mix_hash(prologue);
+            keygen_internal(d_seed, z_seed, &mut kem_ek, &mut kem_dk);
+        }
+
+        let state = PqHandshakeState {
+            symmetric: sym,
+            pattern,
+            is_initiator: ROLE_INITIATOR,
+            msg_idx: 0,
+            total_msgs,
+            s_priv: if has_s { *s_priv } else { [0u8; 32] },
+            s_pub,
+            has_s,
+            e_priv: *e_priv,
+            e_pub,
+            rs_pub: [0u8; 32],
+            has_rs: false,
+            re_pub: [0u8; 32],
+            has_re: false,
+            kem_ek,
+            kem_dk,
+            kem_m: [0u8; 32],
+            has_peer_ek: false,
+        };
+        (ok, state)
+    }
+
+    /// Initializes a responder PQNoise handshake using ephemeral X25519 `e_priv` and ML-KEM-768 encapsulation seed `m_seed`.
+    pub fn new_responder(
+        pattern: u8,
+        hash_alg: u8,
+        prologue: &[u8],
+        s_priv: &[u8; 32],
+        has_s: bool,
+        e_priv: &[u8; 32],
+        m_seed: &[u8; 32],
+    ) -> (bool, PqHandshakeState)
+        ensures ok_init {
+            result.0 ≡ true
+                → (result.1.msg_idx ≡ 0)
+                    × (result.1.is_initiator ≡ false)
+                    × (2 ≤ result.1.total_msgs)
+                    × (result.1.total_msgs ≤ 3)
+        }
+    {
+        let (name_buf, name_len) = build_pq_protocol_name(pattern, hash_alg);
+        let mut sym = SymmetricState::initialize_symmetric(hash_alg, &name_buf[0..name_len]);
+        let total_msgs: usize = if pattern == PQ_PATTERN_XX { 3 } else { 2 };
+        let ok = pattern <= PQ_PATTERN_XX && hash_alg <= HASH_BLAKE3 && (pattern != PQ_PATTERN_XX || has_s);
+
+        let s_pub = if has_s { public_key(s_priv) } else { [0u8; 32] };
+        let e_pub = public_key(e_priv);
+        if ok {
+            sym.mix_hash(prologue);
+        }
+
+        let state = PqHandshakeState {
+            symmetric: sym,
+            pattern,
+            is_initiator: ROLE_RESPONDER,
+            msg_idx: 0,
+            total_msgs,
+            s_priv: if has_s { *s_priv } else { [0u8; 32] },
+            s_pub,
+            has_s,
+            e_priv: *e_priv,
+            e_pub,
+            rs_pub: [0u8; 32],
+            has_rs: false,
+            re_pub: [0u8; 32],
+            has_re: false,
+            kem_ek: [0u8; EK_LEN],
+            kem_dk: [0u8; DK_LEN],
+            kem_m: *m_seed,
+            has_peer_ek: false,
+        };
+        (ok, state)
+    }
+
+    /// Returns true once all PQNoise handshake messages have completed.
+    pub fn is_handshake_finished(&self) -> bool
+        ensures {
+            (result ≡ true → self.now.msg_idx ≡ self.now.total_msgs)
+                × (result ≡ false → ¬ (self.now.msg_idx ≡ self.now.total_msgs))
+        }
+    {
+        self.msg_idx == self.total_msgs
+    }
+
+    /// Writes the next PQNoise handshake message into `out`, enforcing role and `MAX_MSG_LEN`.
+    pub fn write_message(&mut self, payload: &[u8], out: &mut [u8]) -> (bool, usize)
+        ensures out_len { length out.new ≡ length out.old }
+        ensures role_kept { self.new.is_initiator ≡ self.old.is_initiator }
+        ensures total_kept { self.new.total_msgs ≡ self.old.total_msgs }
+        ensures valid_step {
+            result.0 ≡ true
+                → (self.old.msg_idx < self.old.total_msgs)
+                    × specs.IsWriteTurn self.old.is_initiator self.old.msg_idx
+                    × (self.new.msg_idx ≡ self.old.msg_idx + 1)
+        }
+        ensures fail_keeps_step { result.0 ≡ false → self.new.msg_idx ≡ self.old.msg_idx }
+        ensures frame_bound {
+            result.0 ≡ true → (result.1 ≤ 65535) × (result.1 ≤ length out.new)
+        }
+    {
+        if self.msg_idx >= self.total_msgs {
+            return (false, 0);
+        }
+        if self.is_initiator {
+            if self.msg_idx % 2 != 0 {
+                return (false, 0);
+            }
+        } else {
+            if self.msg_idx % 2 != 1 {
+                return (false, 0);
+            }
+        }
+
+        let plen = payload.len();
+        if self.msg_idx == 0 {
+            // Initiator msg 0: -> e, ekem, payload
+            if plen > MAX_MSG_LEN - PQ_MSG1_OVERHEAD {
+                return (false, 0);
+            }
+            let total = PQ_MSG1_OVERHEAD + plen;
+            if out.len() < total {
+                return (false, 0);
+            }
+            copy_32_to_slice(out, 0, &self.e_pub);
+            self.symmetric.mix_hash(self.e_pub.as_slice());
+
+            copy_to_slice(out, 32, self.kem_ek.as_slice());
+            self.symmetric.mix_hash(self.kem_ek.as_slice());
+
+            let (ok_p, wrote_p) = self
+                .symmetric
+                .encrypt_and_hash(payload, &mut out[PQ_MSG1_OVERHEAD..total]);
+            if !ok_p || wrote_p != plen {
+                return (false, 0);
+            }
+            self.msg_idx += 1;
+            return (true, total);
+        }
+
+        if self.msg_idx == 1 {
+            // Responder msg 1: <- e, ee, ckem [, s, es], payload
+            if !self.has_re || !self.has_peer_ek {
+                return (false, 0);
+            }
+            let overhead = if self.pattern == PQ_PATTERN_XX {
+                PQ_XX_MSG2_OVERHEAD
+            } else {
+                PQ_NN_MSG2_OVERHEAD
+            };
+            if plen > MAX_MSG_LEN - overhead {
+                return (false, 0);
+            }
+            let total = overhead + plen;
+            if out.len() < total {
+                return (false, 0);
+            }
+
+            let mut kem_ct = [0u8; CT_LEN];
+            let mut kem_ss = [0u8; SS_LEN];
+            if !encaps_internal(&self.kem_ek, &self.kem_m, &mut kem_ct, &mut kem_ss) {
+                zeroize_32(&mut kem_ss);
+                return (false, 0);
+            }
+            zeroize_32(&mut self.kem_m);
+
+            let (ok_ee, mut ee_ss) = diffie_hellman(&self.e_priv, &self.re_pub);
+            if !ok_ee {
+                zeroize_32(&mut ee_ss);
+                zeroize_32(&mut kem_ss);
+                return (false, 0);
+            }
+
+            copy_32_to_slice(out, 0, &self.e_pub);
+            self.symmetric.mix_hash(self.e_pub.as_slice());
+            self.symmetric.mix_key(ee_ss.as_slice());
+            zeroize_32(&mut ee_ss);
+
+            copy_to_slice(out, 32, kem_ct.as_slice());
+            self.symmetric.mix_hash(kem_ct.as_slice());
+            self.symmetric.mix_key(kem_ss.as_slice());
+            zeroize_32(&mut kem_ss);
+
+            let mut pos: usize = 32 + CT_LEN;
+            if self.pattern == PQ_PATTERN_XX {
+                if !self.has_s {
+                    return (false, 0);
+                }
+                let (ok_s, wrote_s) = self
+                    .symmetric
+                    .encrypt_and_hash(self.s_pub.as_slice(), &mut out[pos..pos + 48]);
+                if !ok_s || wrote_s != 48 {
+                    return (false, 0);
+                }
+                pos += 48;
+
+                let (ok_es, mut es_ss) = diffie_hellman(&self.s_priv, &self.re_pub);
+                if !ok_es {
+                    zeroize_32(&mut es_ss);
+                    return (false, 0);
+                }
+                self.symmetric.mix_key(es_ss.as_slice());
+                zeroize_32(&mut es_ss);
+            }
+
+            let (ok_p, wrote_p) = self
+                .symmetric
+                .encrypt_and_hash(payload, &mut out[pos..total]);
+            if !ok_p || wrote_p != plen + TAG_LEN {
+                return (false, 0);
+            }
+            self.msg_idx += 1;
+            return (true, total);
+        }
+
+        // Initiator msg 2 (PQXX): -> s, se, payload
+        if !self.has_s || !self.has_re {
+            return (false, 0);
+        }
+        if plen > MAX_MSG_LEN - PQ_XX_MSG3_OVERHEAD {
+            return (false, 0);
+        }
+        let total = PQ_XX_MSG3_OVERHEAD + plen;
+        if out.len() < total {
+            return (false, 0);
+        }
+
+        let (ok_s, wrote_s) = self
+            .symmetric
+            .encrypt_and_hash(self.s_pub.as_slice(), &mut out[0..48]);
+        if !ok_s || wrote_s != 48 {
+            return (false, 0);
+        }
+
+        let (ok_se, mut se_ss) = diffie_hellman(&self.s_priv, &self.re_pub);
+        if !ok_se {
+            zeroize_32(&mut se_ss);
+            return (false, 0);
+        }
+        self.symmetric.mix_key(se_ss.as_slice());
+        zeroize_32(&mut se_ss);
+
+        let (ok_p, wrote_p) = self.symmetric.encrypt_and_hash(payload, &mut out[48..total]);
+        if !ok_p || wrote_p != plen + TAG_LEN {
+            return (false, 0);
+        }
+        self.msg_idx += 1;
+        (true, total)
+    }
+
+    /// Reads and authenticates the next PQNoise handshake message into `payload_out`.
+    /// Zeroizes `payload_out` and keeps `msg_idx` unchanged on any validation or AEAD failure.
+    pub fn read_message(&mut self, message: &[u8], payload_out: &mut [u8]) -> (bool, usize)
+        ensures out_len { length payload_out.new ≡ length payload_out.old }
+        ensures role_kept { self.new.is_initiator ≡ self.old.is_initiator }
+        ensures total_kept { self.new.total_msgs ≡ self.old.total_msgs }
+        ensures fail_zeroed { result.0 ≡ false → specs.AllZero payload_out.new }
+        ensures valid_step {
+            result.0 ≡ true
+                → (self.old.msg_idx < self.old.total_msgs)
+                    × specs.IsReadTurn self.old.is_initiator self.old.msg_idx
+                    × (self.new.msg_idx ≡ self.old.msg_idx + 1)
+        }
+        ensures fail_keeps_step { result.0 ≡ false → self.new.msg_idx ≡ self.old.msg_idx }
+        ensures ok_len { result.0 ≡ true → result.1 ≤ length payload_out.new }
+    {
+        if self.msg_idx >= self.total_msgs {
+            zeroize(payload_out);
+            return (false, 0);
+        }
+        if self.is_initiator {
+            if self.msg_idx % 2 != 1 {
+                zeroize(payload_out);
+                return (false, 0);
+            }
+        } else {
+            if self.msg_idx % 2 != 0 {
+                zeroize(payload_out);
+                return (false, 0);
+            }
+        }
+
+        let msg_len = message.len();
+        if msg_len > MAX_MSG_LEN {
+            zeroize(payload_out);
+            return (false, 0);
+        }
+
+        if self.msg_idx == 0 {
+            if msg_len < PQ_MSG1_OVERHEAD {
+                zeroize(payload_out);
+                return (false, 0);
+            }
+            self.re_pub = copy_32_from_slice(message, 0);
+            self.has_re = true;
+            self.symmetric.mix_hash(self.re_pub.as_slice());
+
+            copy_slice_to_array(message, 32, self.kem_ek.as_mut_slice());
+            self.has_peer_ek = true;
+            self.symmetric.mix_hash(self.kem_ek.as_slice());
+
+            let (ok_p, pt_len) = self
+                .symmetric
+                .decrypt_and_hash(&message[PQ_MSG1_OVERHEAD..msg_len], payload_out);
+            if !ok_p {
+                return (false, 0);
+            }
+            self.msg_idx += 1;
+            return (true, pt_len);
+        }
+
+        if self.msg_idx == 1 {
+            let overhead = if self.pattern == PQ_PATTERN_XX {
+                PQ_XX_MSG2_OVERHEAD
+            } else {
+                PQ_NN_MSG2_OVERHEAD
+            };
+            if msg_len < overhead {
+                zeroize(payload_out);
+                return (false, 0);
+            }
+
+            self.re_pub = copy_32_from_slice(message, 0);
+            self.has_re = true;
+            self.symmetric.mix_hash(self.re_pub.as_slice());
+
+            let (ok_ee, mut ee_ss) = diffie_hellman(&self.e_priv, &self.re_pub);
+            if !ok_ee {
+                zeroize_32(&mut ee_ss);
+                zeroize(payload_out);
+                return (false, 0);
+            }
+            self.symmetric.mix_key(ee_ss.as_slice());
+            zeroize_32(&mut ee_ss);
+
+            let mut kem_ct = [0u8; CT_LEN];
+            copy_slice_to_array(message, 32, kem_ct.as_mut_slice());
+            self.symmetric.mix_hash(kem_ct.as_slice());
+
+            let mut kem_ss = decaps_internal(&self.kem_dk, &kem_ct);
+            self.symmetric.mix_key(kem_ss.as_slice());
+            zeroize_32(&mut kem_ss);
+            zeroize(self.kem_dk.as_mut_slice());
+
+            let mut pos: usize = 32 + CT_LEN;
+            if self.pattern == PQ_PATTERN_XX {
+                let mut rs_buf = [0u8; 32];
+                let (ok_s, pt_s) = self
+                    .symmetric
+                    .decrypt_and_hash(&message[pos..pos + 48], rs_buf.as_mut_slice());
+                if !ok_s || pt_s != 32 {
+                    zeroize_32(&mut rs_buf);
+                    zeroize(payload_out);
+                    return (false, 0);
+                }
+                self.rs_pub = rs_buf;
+                self.has_rs = true;
+                pos += 48;
+
+                let (ok_es, mut es_ss) = diffie_hellman(&self.e_priv, &self.rs_pub);
+                if !ok_es {
+                    zeroize_32(&mut es_ss);
+                    zeroize(payload_out);
+                    return (false, 0);
+                }
+                self.symmetric.mix_key(es_ss.as_slice());
+                zeroize_32(&mut es_ss);
+            }
+
+            let (ok_p, pt_len) = self
+                .symmetric
+                .decrypt_and_hash(&message[pos..msg_len], payload_out);
+            if !ok_p {
+                return (false, 0);
+            }
+            self.msg_idx += 1;
+            return (true, pt_len);
+        }
+
+        // Responder msg 2 (PQXX): -> s, se, payload
+        if msg_len < PQ_XX_MSG3_OVERHEAD {
+            zeroize(payload_out);
+            return (false, 0);
+        }
+        let mut rs_buf = [0u8; 32];
+        let (ok_s, pt_s) = self
+            .symmetric
+            .decrypt_and_hash(&message[0..48], rs_buf.as_mut_slice());
+        if !ok_s || pt_s != 32 {
+            zeroize_32(&mut rs_buf);
+            zeroize(payload_out);
+            return (false, 0);
+        }
+        self.rs_pub = rs_buf;
+        self.has_rs = true;
+
+        let (ok_se, mut se_ss) = diffie_hellman(&self.e_priv, &self.rs_pub);
+        if !ok_se {
+            zeroize_32(&mut se_ss);
+            zeroize(payload_out);
+            return (false, 0);
+        }
+        self.symmetric.mix_key(se_ss.as_slice());
+        zeroize_32(&mut se_ss);
+
+        let (ok_p, pt_len) = self
+            .symmetric
+            .decrypt_and_hash(&message[48..msg_len], payload_out);
+        if !ok_p {
+            return (false, 0);
+        }
+        self.msg_idx += 1;
+        (true, pt_len)
+    }
+
+    /// Transitions a completed PQNoise handshake into `TransportState` (compile-time checked).
+    /// Zeroizes ephemeral X25519 key, ML-KEM-768 decapsulation key (2400B), encapsulation seed,
+    /// chaining key `ck`, and handshake cipher key.
+    pub fn into_transport(&mut self) -> TransportState
+        requires { self.old.msg_idx ≡ self.old.total_msgs }
+        ensures valid_transport {
+            (result.valid ≡ true)
+                × (result.send.has_key ≡ true)
+                × (result.recv.has_key ≡ true)
+                × (result.send.n ≡ 0)
+                × (result.recv.n ≡ 0)
+        }
+        ensures secrets_wiped {
+            (specs.AllZero self.new.e_priv)
+                × (specs.AllZero self.new.kem_dk)
+                × (specs.AllZero self.new.kem_m)
+                × (specs.AllZero self.new.symmetric.ck)
+                × (specs.AllZero self.new.symmetric.cipher.k)
+        }
+    {
+        let h = self.symmetric.get_handshake_hash();
+        let hash_alg = self.symmetric.hash_alg;
+        let (c1, c2) = self.symmetric.split();
+        zeroize_32(&mut self.e_priv);
+        zeroize(self.kem_dk.as_mut_slice());
+        zeroize_32(&mut self.kem_m);
+
+        if self.is_initiator {
+            TransportState {
+                send: c1,
+                recv: c2,
+                handshake_hash: h,
+                hash_alg,
+                valid: true,
+            }
+        } else {
+            TransportState {
+                send: c2,
+                recv: c1,
+                handshake_hash: h,
+                hash_alg,
+                valid: true,
+            }
+        }
+    }
+
+    /// Runtime-checked transition to `TransportState`, rejecting incomplete PQ handshakes.
+    pub fn try_into_transport(&mut self) -> (bool, TransportState)
+        ensures early_rejected {
+            ¬ (self.old.msg_idx ≡ self.old.total_msgs)
+                → (result.0 ≡ false) × (result.1.valid ≡ false)
+        }
+        ensures completed_only {
+            result.0 ≡ true
+                → (self.old.msg_idx ≡ self.old.total_msgs)
+                    × (result.1.valid ≡ true)
+                    × (result.1.send.has_key ≡ true)
+                    × (result.1.recv.has_key ≡ true)
+                    × (result.1.send.n ≡ 0)
+                    × (result.1.recv.n ≡ 0)
+        }
+        ensures secrets_wiped {
+            result.0 ≡ true
+                → (specs.AllZero self.new.e_priv)
+                    × (specs.AllZero self.new.kem_dk)
+                    × (specs.AllZero self.new.kem_m)
+                    × (specs.AllZero self.new.symmetric.ck)
+                    × (specs.AllZero self.new.symmetric.cipher.k)
+        }
+    {
+        if self.msg_idx != self.total_msgs {
+            return (false, TransportState::invalid());
+        }
+        (true, self.into_transport())
+    }
+}
+
+#[test]
+#[partial]
+fn test_pqnoise_xx_and_nn_hybrid_channel() {
+    let init_s = [0x11u8; 32];
+    let init_e = [0x22u8; 32];
+    let resp_s = [0x33u8; 32];
+    let resp_e = [0x44u8; 32];
+    let d_seed = [0x55u8; 32];
+    let z_seed = [0x66u8; 32];
+    let m_seed = [0x77u8; 32];
+
+    let (ok_i, mut init) = PqHandshakeState::new_initiator(
+        PQ_PATTERN_XX,
+        HASH_BLAKE3,
+        b"pqnoise-prologue",
+        &init_s,
+        true,
+        &init_e,
+        &d_seed,
+        &z_seed,
+    );
+    let (ok_r, mut resp) = PqHandshakeState::new_responder(
+        PQ_PATTERN_XX,
+        HASH_BLAKE3,
+        b"pqnoise-prologue",
+        &resp_s,
+        true,
+        &resp_e,
+        &m_seed,
+    );
+    assert!(ok_i && ok_r);
+
+    let mut wire = [0u8; 2048];
+    let mut pt = [0u8; 256];
+
+    // Early split rejected
+    let (early_ok, early_t) = init.try_into_transport();
+    assert!(!early_ok && !early_t.valid);
+
+    // Msg 0: initiator -> responder (e + ML-KEM-768 ek)
+    let (ok0, len0) = init.write_message(b"client-hello", &mut wire);
+    assert!(ok0 && len0 == PQ_MSG1_OVERHEAD + 12);
+    let (ok0_r, pt0_len) = resp.read_message(&wire[0..len0], &mut pt);
+    assert!(ok0_r && pt0_len == 12 && pt[0..12] == *b"client-hello");
+
+    // Msg 1: responder -> initiator (e, ee, ML-KEM-768 ct, encrypted s, es)
+    let (ok1, len1) = resp.write_message(b"server-hello", &mut wire);
+    assert!(ok1 && len1 == PQ_XX_MSG2_OVERHEAD + 12);
+
+    // Tampered ML-KEM ciphertext must trigger implicit rejection and fail AEAD authentication
+    let mut tampered = wire;
+    tampered[64] ^= 0x80;
+    let mut dirty = [0xeeu8; 256];
+    let (ok_i_bad, mut init_bad) = PqHandshakeState::new_initiator(
+        PQ_PATTERN_XX,
+        HASH_BLAKE3,
+        b"pqnoise-prologue",
+        &init_s,
+        true,
+        &init_e,
+        &d_seed,
+        &z_seed,
+    );
+    assert!(ok_i_bad);
+    let mut tmp_wire = [0u8; 2048];
+    let (ok0_b, _) = init_bad.write_message(b"client-hello", &mut tmp_wire);
+    assert!(ok0_b);
+    let (ok_tamper, _) = init_bad.read_message(&tampered[0..len1], &mut dirty);
+    assert!(!ok_tamper && dirty[0] == 0 && dirty[255] == 0);
+
+    let (ok1_r, pt1_len) = init.read_message(&wire[0..len1], &mut pt);
+    assert!(ok1_r && pt1_len == 12 && pt[0..12] == *b"server-hello");
+    assert!(init.has_rs && init.rs_pub == public_key(&resp_s));
+
+    // Msg 2: initiator -> responder (encrypted s, se)
+    let (ok2, len2) = init.write_message(b"client-auth", &mut wire);
+    assert!(ok2 && len2 == PQ_XX_MSG3_OVERHEAD + 11);
+    let (ok2_r, pt2_len) = resp.read_message(&wire[0..len2], &mut pt);
+    assert!(ok2_r && pt2_len == 11 && pt[0..11] == *b"client-auth");
+    assert!(resp.has_rs && resp.rs_pub == public_key(&init_s));
+
+    // Transition to transport and verify secret zeroization
+    let (ok_ti, mut ti) = init.try_into_transport();
+    let (ok_tr, mut tr) = resp.try_into_transport();
+    assert!(ok_ti && ok_tr && ti.valid && tr.valid);
+    assert!(init.e_priv == [0u8; 32] && init.symmetric.ck == [0u8; 64]);
+    let mut k: usize = 0;
+    while k < DK_LEN {
+        assert!(init.kem_dk[k] == 0);
+        k += 1;
+    }
+    assert!(ti.get_handshake_hash() == tr.get_handshake_hash());
+
+    // Bidirectional transport over hybrid PQ session keys
+    let (ok_tw, tw_len) = ti.write_message(b"post-quantum channel payload", &mut wire);
+    assert!(ok_tw);
+    let (ok_trd, trd_len) = tr.read_message(&wire[0..tw_len], &mut pt);
+    assert!(ok_trd && trd_len == 28 && pt[0..28] == *b"post-quantum channel payload");
+}

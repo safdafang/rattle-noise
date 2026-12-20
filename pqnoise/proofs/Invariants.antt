@@ -1,0 +1,54 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌
+from Rattle.noise_pq.crate.given use
+    append_bytes-given, copy_32_from_slice-given, copy_32_to_slice-given, copy_slice_to_array-given,
+    copy_to_slice-given
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub append_bytes {𝓁} : append_bytes-given {𝓁, _}
+append_bytes = record {
+  copy_app = λ now.
+      (now.i ≤ now.slen)
+      × (now.args.pos + now.slen ≤ length now.dst.old)
+      × (length now.dst.old ≡ length now.args.dst.old);
+  copy_app-measure = λ now. now.slen - now.i;
+}
+
+abbrev pub copy_to_slice {𝓁} : copy_to_slice-given {𝓁, _}
+copy_to_slice = record {
+  copy_out = λ now.
+      (now.i ≤ now.slen)
+      × (now.args.off + now.slen ≤ length now.dst.old)
+      × (length now.dst.old ≡ length now.args.dst.old);
+  copy_out-measure = λ now. now.slen - now.i;
+}
+
+abbrev pub copy_slice_to_array {𝓁} : copy_slice_to_array-given {𝓁, _}
+copy_slice_to_array = record {
+  copy_in = λ now.
+      (now.i ≤ now.dlen)
+      × (now.args.off + now.dlen ≤ length now.args.src.now)
+      × (length now.dst.old ≡ length now.args.dst.old);
+  copy_in-measure = λ now. now.dlen - now.i;
+}
+
+abbrev pub copy_32_to_slice {𝓁} : copy_32_to_slice-given {𝓁, _}
+copy_32_to_slice = record {
+  copy32_w = λ now.
+      (now.i ≤ 32)
+      × (now.args.off + 32 ≤ length now.dst.old)
+      × (length now.dst.old ≡ length now.args.dst.old);
+  copy32_w-measure = λ now. 32 - now.i;
+}
+
+abbrev pub copy_32_from_slice {𝓁} : copy_32_from_slice-given {𝓁, _}
+copy_32_from_slice = record {
+  copy32_r = λ now.
+      (now.i ≤ 32)
+      × (now.args.off + 32 ≤ length now.args.src.now)
+      × (length now.out ≡ 32);
+  copy32_r-measure = λ now. 32 - now.i;
+}
