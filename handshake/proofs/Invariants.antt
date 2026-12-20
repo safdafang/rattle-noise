@@ -1,0 +1,66 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌
+from Rattle.noise_handshake.crate.given use
+    append_bytes-given, copy_32_from_slice-given, copy_32_to_slice-given,
+    impl-HandshakeState-read_message-given, impl-HandshakeState-write_message-given
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub append_bytes {𝓁} : append_bytes-given {𝓁, _}
+append_bytes = record {
+  copy_app = λ now.
+      (now.i ≤ now.slen)
+      × (now.args.pos + now.slen ≤ length now.dst.old)
+      × (length now.dst.old ≡ length now.args.dst.old);
+  copy_app-measure = λ now. now.slen - now.i;
+}
+
+abbrev pub copy_32_to_slice {𝓁} : copy_32_to_slice-given {𝓁, _}
+copy_32_to_slice = record {
+  copy32_w = λ now.
+      (now.i ≤ 32)
+      × (now.args.off + 32 ≤ length now.dst.old)
+      × (length now.dst.old ≡ length now.args.dst.old);
+  copy32_w-measure = λ now. 32 - now.i;
+}
+
+abbrev pub copy_32_from_slice {𝓁} : copy_32_from_slice-given {𝓁, _}
+copy_32_from_slice = record {
+  copy32_r = λ now.
+      (now.i ≤ 32)
+      × (now.args.off + 32 ≤ length now.args.src.now)
+      × (length now.out ≡ 32);
+  copy32_r-measure = λ now. 32 - now.i;
+}
+
+abbrev pub impl-HandshakeState-write_message {𝓁} : impl-HandshakeState-write_message-given {𝓁, _}
+impl-HandshakeState-write_message = record {
+  tok_loop = λ now.
+      (now.ti ≤ now.tlen)
+      × (now.tlen ≤ 6)
+      × (length now.tokens ≡ 6)
+      × (now.pos ≤ 65535)
+      × (now.pos ≤ length now.out.old)
+      × (length now.out.old ≡ length now.args.out.old)
+      × (now.self.old.msg_idx ≡ now.args.self.old.msg_idx)
+      × (now.self.old.total_msgs ≡ now.args.self.old.total_msgs)
+      × (now.self.old.is_initiator ≡ now.args.self.old.is_initiator);
+  tok_loop-measure = λ now. now.tlen - now.ti;
+}
+
+abbrev pub impl-HandshakeState-read_message {𝓁} : impl-HandshakeState-read_message-given {𝓁, _}
+impl-HandshakeState-read_message = record {
+  tok_loop = λ now.
+      (now.ti ≤ now.tlen)
+      × (now.tlen ≤ 6)
+      × (length now.tokens ≡ 6)
+      × (now.pos ≤ now.msg_len)
+      × (now.msg_len ≤ 65535)
+      × (length now.payload_out.old ≡ length now.args.payload_out.old)
+      × (now.self.old.msg_idx ≡ now.args.self.old.msg_idx)
+      × (now.self.old.total_msgs ≡ now.args.self.old.total_msgs)
+      × (now.self.old.is_initiator ≡ now.args.self.old.is_initiator);
+  tok_loop-measure = λ now. now.tlen - now.ti;
+}

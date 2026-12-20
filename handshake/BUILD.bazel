@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rattle_library(
+    name = "noise_handshake",
+    deps = [
+        "@rattle//library/std",
+        "@rattle_crypto//ct:crypto_ct",
+        "@rattle_crypto//x25519:crypto_x25519",
+        "//cipher:noise_cipher",
+        "//symmetric:noise_symmetric",
+    ],
+)
+
+rattle_test(
+    name = "noise_handshake_test",
+    size = "small",
+    crate = ":noise_handshake",
+)

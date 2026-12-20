@@ -1,0 +1,70 @@
+-- Formal state-machine specifications for Noise Protocol Framework rev. 34 handshakes.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+pub from Rattle.noise_symmetric.specs use
+    AllZero, BytesEq, HASH_BLAKE3, HASH_SHA256, HASH_SHA512, MAX_MSG_LEN, MAX_NONCE, TAG_LEN
+from std.Bool use Bool, cond, false, true
+from std.Path use ◌≡◌
+
+abbrev pub PATTERN_NN : ℕ
+PATTERN_NN = 0
+
+abbrev pub PATTERN_NK : ℕ
+PATTERN_NK = 1
+
+abbrev pub PATTERN_NX : ℕ
+PATTERN_NX = 2
+
+abbrev pub PATTERN_KN : ℕ
+PATTERN_KN = 3
+
+abbrev pub PATTERN_KK : ℕ
+PATTERN_KK = 4
+
+abbrev pub PATTERN_KX : ℕ
+PATTERN_KX = 5
+
+abbrev pub PATTERN_XN : ℕ
+PATTERN_XN = 6
+
+abbrev pub PATTERN_XK : ℕ
+PATTERN_XK = 7
+
+abbrev pub PATTERN_IN : ℕ
+PATTERN_IN = 8
+
+abbrev pub PATTERN_IK : ℕ
+PATTERN_IK = 9
+
+abbrev pub PATTERN_IX : ℕ
+PATTERN_IX = 10
+
+abbrev pub PATTERN_XX : ℕ
+PATTERN_XX = 11
+
+abbrev pub PATTERN_XXPSK3 : ℕ
+PATTERN_XXPSK3 = 12
+
+abbrev pub PATTERN_IKPSK2 : ℕ
+PATTERN_IKPSK2 = 13
+
+-- Initiator writes on even message indices (0, 2, ...); responder writes on odd indices (1, 3, ...).
+abbrev pub IsWriteTurn : Bool → ℕ → Type 0
+IsWriteTurn is_init idx = cond is_init (idx % 2 ≡ 0) (idx % 2 ≡ 1)
+
+-- Initiator reads on odd message indices; responder reads on even indices.
+abbrev pub IsReadTurn : Bool → ℕ → Type 0
+IsReadTurn is_init idx = cond is_init (idx % 2 ≡ 1) (idx % 2 ≡ 0)
+
+-- Write and read turns are mutually exclusive for every role and message index.
+pub turns_disjoint : (is_init : Bool) (idx : ℕ)
+    → IsWriteTurn is_init idx
+    → ¬ (IsReadTurn is_init idx)
+turns_disjoint true idx hw hr = omega only (hw, hr)
+turns_disjoint false idx hw hr = omega only (hw, hr)
+
+-- Initiator and responder can never hold the write turn at the same step.
+pub roles_exclusive_write : (idx : ℕ)
+    → IsWriteTurn true idx
+    → ¬ (IsWriteTurn false idx)
+roles_exclusive_write idx hi hr = omega only (hi, hr)
