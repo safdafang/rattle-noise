@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rattle_library(
+    name = "noise_symmetric",
+    deps = [
+        "@rattle//library/std",
+        "@rattle_crypto//blake3:crypto_blake3",
+        "@rattle_crypto//ct:crypto_ct",
+        "@rattle_crypto//hmac:crypto_hmac",
+        "@rattle_crypto//sha256:crypto_sha256",
+        "@rattle_crypto//sha512:crypto_sha512",
+        "//cipher:noise_cipher",
+    ],
+)
+
+rattle_test(
+    name = "noise_symmetric_test",
+    size = "small",
+    crate = ":noise_symmetric",
+)

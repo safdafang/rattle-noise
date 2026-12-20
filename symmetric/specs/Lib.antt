@@ -1,0 +1,13 @@
+-- Formal specifications for Noise Protocol Framework rev. 34 SymmetricState.
+
+from Prim.Native.Nat use ℕ
+pub from Rattle.noise_cipher.specs use AllZero, BytesEq, MAX_MSG_LEN, MAX_NONCE, TAG_LEN
+
+abbrev pub HASH_SHA256 : ℕ
+HASH_SHA256 = 0
+
+abbrev pub HASH_SHA512 : ℕ
+HASH_SHA512 = 1
+
+abbrev pub HASH_BLAKE3 : ℕ
+HASH_BLAKE3 = 2

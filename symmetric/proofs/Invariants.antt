@@ -1,0 +1,60 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌, ◌≤◌
+from Rattle.noise_symmetric.crate.given use
+    first_32-given, hmac_blake3-given, hmac_sha512-given,
+    impl-SymmetricState-initialize_symmetric-given, widen_32-given
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub widen_32 {𝓁} : widen_32-given {𝓁, _}
+widen_32 = record {
+  widen = λ now. (now.i ≤ 32) × (length now.out ≡ 64);
+  widen-measure = λ now. 32 - now.i;
+}
+
+abbrev pub first_32 {𝓁} : first_32-given {𝓁, _}
+first_32 = record {
+  narrow = λ now. (now.i ≤ 32) × (length now.out ≡ 32);
+  narrow-measure = λ now. 32 - now.i;
+}
+
+abbrev pub hmac_sha512 {𝓁} : hmac_sha512-given {𝓁, _}
+hmac_sha512 = record {
+  copy_hash = λ now. (now.i ≤ 64) × (length now.key_block ≡ 128) × (length now.hashed ≡ 64);
+  copy_hash-measure = λ now. 64 - now.i;
+  copy_key = λ now. (now.i ≤ now.klen) × (now.klen ≤ 128) × (length now.key_block ≡ 128);
+  copy_key-measure = λ now. now.klen - now.i;
+  xor_pads = λ now.
+      (now.i ≤ 128)
+      × (length now.key_block ≡ 128)
+      × (length now.ipad_key ≡ 128)
+      × (length now.opad_key ≡ 128);
+  xor_pads-measure = λ now. 128 - now.i;
+}
+
+abbrev pub hmac_blake3 {𝓁} : hmac_blake3-given {𝓁, _}
+hmac_blake3 = record {
+  copy_hash = λ now. (now.i ≤ 32) × (length now.key_block ≡ 64) × (length now.hashed ≡ 32);
+  copy_hash-measure = λ now. 32 - now.i;
+  copy_key = λ now. (now.i ≤ now.klen) × (now.klen ≤ 64) × (length now.key_block ≡ 64);
+  copy_key-measure = λ now. now.klen - now.i;
+  xor_pads = λ now.
+      (now.i ≤ 64)
+      × (length now.key_block ≡ 64)
+      × (length now.ipad_key ≡ 64)
+      × (length now.opad_key ≡ 64);
+  xor_pads-measure = λ now. 64 - now.i;
+}
+
+abbrev pub impl-SymmetricState-initialize_symmetric {𝓁} :
+    impl-SymmetricState-initialize_symmetric-given {𝓁, _}
+impl-SymmetricState-initialize_symmetric = record {
+  copy_name = λ now.
+      (now.i ≤ now.plen)
+      × (now.plen ≤ now.hlen)
+      × (now.hlen ≤ 64)
+      × (length now.h ≡ 64);
+  copy_name-measure = λ now. now.plen - now.i;
+}

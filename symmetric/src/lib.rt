@@ -1,0 +1,486 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Noise Protocol Framework (rev. 34) SymmetricState supporting SHA-256, SHA-512, and BLAKE3.
+
+ghost { from native.List use length };
+ghost { from std.Bool use true, false };
+
+use crypto_blake3::{Hasher as Blake3Hasher, hash as blake3_hash};
+use crypto_ct::{zeroize, zeroize_32, zeroize_64};
+use crypto_hmac::HmacSha256;
+use crypto_sha256::{Sha256, digest as sha256_digest};
+use crypto_sha512::{Sha512, digest as sha512_digest};
+use noise_cipher::{CipherState, MAX_MSG_LEN, MAX_NONCE};
+
+pub const HASH_SHA256: u8 = 0;
+pub const HASH_SHA512: u8 = 1;
+pub const HASH_BLAKE3: u8 = 2;
+
+const IPAD: u8 = 0x36;
+const OPAD: u8 = 0x5c;
+
+/// Digest length in bytes for `hash_alg` (64 for SHA-512, 32 for SHA-256 and BLAKE3).
+#[inline]
+pub fn hash_len(alg: u8) -> usize
+    ensures { (alg ≡ 1 → result ≡ 64) × (¬ (alg ≡ 1) → result ≡ 32) }
+{
+    if alg == HASH_SHA512 {
+        64
+    } else {
+        32
+    }
+}
+
+fn widen_32(src: &[u8; 32]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let mut i: usize = 0;
+    'widen: while i < 32 {
+        out[i] = src[i];
+        i += 1;
+    }
+    out
+}
+
+/// Copies the first 32 bytes of a 64-byte buffer (Noise SHA-512 key truncation).
+pub fn first_32(src: &[u8; 64]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut i: usize = 0;
+    'narrow: while i < 32 {
+        out[i] = src[i];
+        i += 1;
+    }
+    out
+}
+
+/// RFC 2104 HMAC-SHA512 over `a || b` with zero heap allocation.
+pub fn hmac_sha512(key: &[u8], a: &[u8], b: &[u8]) -> [u8; 64] {
+    let mut key_block = [0u8; 128];
+    let klen = key.len();
+    if klen > 128 {
+        let mut hashed = sha512_digest(key);
+        let mut i: usize = 0;
+        'copy_hash: while i < 64 {
+            key_block[i] = hashed[i];
+            i += 1;
+        }
+        zeroize_64(&mut hashed);
+    } else {
+        let mut i: usize = 0;
+        'copy_key: while i < klen {
+            key_block[i] = key[i];
+            i += 1;
+        }
+    }
+
+    let mut ipad_key = [0u8; 128];
+    let mut opad_key = [0u8; 128];
+    let mut i: usize = 0;
+    'xor_pads: while i < 128 {
+        ipad_key[i] = key_block[i] ^ IPAD;
+        opad_key[i] = key_block[i] ^ OPAD;
+        i += 1;
+    }
+
+    let mut inner = Sha512::new();
+    inner.update(ipad_key.as_slice());
+    inner.update(a);
+    inner.update(b);
+    let mut inner_hash = inner.finalize();
+
+    let mut outer = Sha512::new();
+    outer.update(opad_key.as_slice());
+    outer.update(inner_hash.as_slice());
+    let out = outer.finalize();
+
+    zeroize(key_block.as_mut_slice());
+    zeroize(ipad_key.as_mut_slice());
+    zeroize(opad_key.as_mut_slice());
+    zeroize_64(&mut inner_hash);
+    out
+}
+
+/// RFC 2104 HMAC-BLAKE3 (64-byte block) over `a || b` with zero heap allocation.
+pub fn hmac_blake3(key: &[u8], a: &[u8], b: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    let klen = key.len();
+    if klen > 64 {
+        let mut hashed = blake3_hash(key);
+        let mut i: usize = 0;
+        'copy_hash: while i < 32 {
+            key_block[i] = hashed[i];
+            i += 1;
+        }
+        zeroize_32(&mut hashed);
+    } else {
+        let mut i: usize = 0;
+        'copy_key: while i < klen {
+            key_block[i] = key[i];
+            i += 1;
+        }
+    }
+
+    let mut ipad_key = [0u8; 64];
+    let mut opad_key = [0u8; 64];
+    let mut i: usize = 0;
+    'xor_pads: while i < 64 {
+        ipad_key[i] = key_block[i] ^ IPAD;
+        opad_key[i] = key_block[i] ^ OPAD;
+        i += 1;
+    }
+
+    let mut inner = Blake3Hasher::new();
+    inner.update(ipad_key.as_slice());
+    inner.update(a);
+    inner.update(b);
+    let mut inner_hash = inner.finalize();
+
+    let mut outer = Blake3Hasher::new();
+    outer.update(opad_key.as_slice());
+    outer.update(inner_hash.as_slice());
+    let out = outer.finalize();
+
+    zeroize_64(&mut key_block);
+    zeroize_64(&mut ipad_key);
+    zeroize_64(&mut opad_key);
+    zeroize_32(&mut inner_hash);
+    out
+}
+
+fn hash_single(alg: u8, data: &[u8]) -> [u8; 64] {
+    if alg == HASH_SHA512 {
+        sha512_digest(data)
+    } else if alg == HASH_BLAKE3 {
+        let d = blake3_hash(data);
+        widen_32(&d)
+    } else {
+        let d = sha256_digest(data);
+        widen_32(&d)
+    }
+}
+
+fn hash_pair(alg: u8, a: &[u8], b: &[u8]) -> [u8; 64] {
+    if alg == HASH_SHA512 {
+        let mut h = Sha512::new();
+        h.update(a);
+        h.update(b);
+        h.finalize()
+    } else if alg == HASH_BLAKE3 {
+        let mut h = Blake3Hasher::new();
+        h.update(a);
+        h.update(b);
+        let d = h.finalize();
+        widen_32(&d)
+    } else {
+        let mut h = Sha256::new();
+        h.update(a);
+        h.update(b);
+        let d = h.finalize();
+        widen_32(&d)
+    }
+}
+
+fn hmac_hash_pair(alg: u8, key: &[u8], a: &[u8], b: &[u8]) -> [u8; 64] {
+    if alg == HASH_SHA512 {
+        hmac_sha512(key, a, b)
+    } else if alg == HASH_BLAKE3 {
+        let mut d = hmac_blake3(key, a, b);
+        let wide = widen_32(&d);
+        zeroize_32(&mut d);
+        wide
+    } else {
+        let mut ctx = HmacSha256::new(key);
+        ctx.update(a);
+        ctx.update(b);
+        let mut d = ctx.finalize();
+        let wide = widen_32(&d);
+        zeroize_32(&mut d);
+        wide
+    }
+}
+
+/// Noise rev. 34 §4.3 HKDF returning 2 outputs `(output1, output2)`.
+pub fn noise_hkdf2(alg: u8, ck: &[u8; 64], ikm: &[u8]) -> ([u8; 64], [u8; 64]) {
+    let hlen = hash_len(alg);
+    let mut temp_key = hmac_hash_pair(alg, &ck[0..hlen], ikm, &[]);
+    let c1 = [1u8];
+    let c2 = [2u8];
+    let out1 = hmac_hash_pair(alg, &temp_key[0..hlen], &c1, &[]);
+    let out2 = hmac_hash_pair(alg, &temp_key[0..hlen], &out1[0..hlen], &c2);
+    zeroize_64(&mut temp_key);
+    (out1, out2)
+}
+
+/// Noise rev. 34 §4.3 HKDF returning 3 outputs `(output1, output2, output3)`.
+pub fn noise_hkdf3(alg: u8, ck: &[u8; 64], ikm: &[u8]) -> ([u8; 64], [u8; 64], [u8; 64]) {
+    let hlen = hash_len(alg);
+    let mut temp_key = hmac_hash_pair(alg, &ck[0..hlen], ikm, &[]);
+    let c1 = [1u8];
+    let c2 = [2u8];
+    let c3 = [3u8];
+    let out1 = hmac_hash_pair(alg, &temp_key[0..hlen], &c1, &[]);
+    let out2 = hmac_hash_pair(alg, &temp_key[0..hlen], &out1[0..hlen], &c2);
+    let out3 = hmac_hash_pair(alg, &temp_key[0..hlen], &out2[0..hlen], &c3);
+    zeroize_64(&mut temp_key);
+    (out1, out2, out3)
+}
+
+/// Noise rev. 34 SymmetricState wrapping `CipherState`, chaining key `ck`, and transcript hash `h`.
+#[derive(Drop)]
+pub struct SymmetricState {
+    pub cipher: CipherState,
+    pub ck: [u8; 64],
+    pub h: [u8; 64],
+    pub hash_alg: u8,
+}
+
+impl SymmetricState {
+    /// Noise `InitializeSymmetric(protocol_name)`.
+    pub fn initialize_symmetric(hash_alg: u8, protocol_name: &[u8]) -> SymmetricState
+        ensures {
+            (result.hash_alg ≡ hash_alg)
+                × (result.cipher.has_key ≡ false)
+                × (result.cipher.n ≡ 0)
+                × (specs.AllZero result.cipher.k)
+        }
+    {
+        let hlen = hash_len(hash_alg);
+        let plen = protocol_name.len();
+        let h = if plen <= hlen {
+            let mut h = [0u8; 64];
+            let mut i: usize = 0;
+            'copy_name: while i < plen {
+                h[i] = protocol_name[i];
+                i += 1;
+            }
+            h
+        } else {
+            hash_single(hash_alg, protocol_name)
+        };
+        SymmetricState {
+            cipher: CipherState::empty(),
+            ck: h,
+            h,
+            hash_alg,
+        }
+    }
+
+    /// Noise `MixKey(input_key_material)`.
+    pub fn mix_key(&mut self, ikm: &[u8])
+        ensures {
+            (self.new.cipher.has_key ≡ true)
+                × (self.new.cipher.n ≡ 0)
+                × (self.new.hash_alg ≡ self.old.hash_alg)
+        }
+    {
+        let (next_ck, mut temp_k) = noise_hkdf2(self.hash_alg, &self.ck, ikm);
+        self.ck = next_ck;
+        let mut k32 = first_32(&temp_k);
+        self.cipher.initialize_key(&k32);
+        zeroize_64(&mut temp_k);
+        zeroize_32(&mut k32);
+    }
+
+    /// Noise `MixHash(data)`.
+    pub fn mix_hash(&mut self, data: &[u8])
+        ensures {
+            (self.new.cipher.has_key ≡ self.old.cipher.has_key)
+                × (self.new.cipher.n ≡ self.old.cipher.n)
+                × (self.new.hash_alg ≡ self.old.hash_alg)
+        }
+    {
+        let hlen = hash_len(self.hash_alg);
+        self.h = hash_pair(self.hash_alg, &self.h[0..hlen], data);
+    }
+
+    /// Noise `MixKeyAndHash(input_key_material)` for PSK handshakes.
+    pub fn mix_key_and_hash(&mut self, ikm: &[u8])
+        ensures {
+            (self.new.cipher.has_key ≡ true)
+                × (self.new.cipher.n ≡ 0)
+                × (self.new.hash_alg ≡ self.old.hash_alg)
+        }
+    {
+        let (next_ck, mut temp_h, mut temp_k) = noise_hkdf3(self.hash_alg, &self.ck, ikm);
+        self.ck = next_ck;
+        let hlen = hash_len(self.hash_alg);
+        self.mix_hash(&temp_h[0..hlen]);
+        let mut k32 = first_32(&temp_k);
+        self.cipher.initialize_key(&k32);
+        zeroize_64(&mut temp_h);
+        zeroize_64(&mut temp_k);
+        zeroize_32(&mut k32);
+    }
+
+    /// Returns the transcript hash buffer (first `hash_len(self.hash_alg)` bytes are active).
+    pub fn get_handshake_hash(&self) -> [u8; 64] {
+        self.h
+    }
+
+    /// Returns the first 32 bytes of `h` (exact digest for SHA-256 and BLAKE3).
+    pub fn get_handshake_hash_32(&self) -> [u8; 32] {
+        first_32(&self.h)
+    }
+
+    /// Noise `EncryptAndHash(plaintext)` into `out`.
+    pub fn encrypt_and_hash(&mut self, plaintext: &[u8], out: &mut [u8]) -> (bool, usize)
+        ensures out_len { length out.new ≡ length out.old }
+        ensures hash_alg_kept { self.new.hash_alg ≡ self.old.hash_alg }
+        ensures key_flag_kept { self.new.cipher.has_key ≡ self.old.cipher.has_key }
+        ensures nonce_strictly_monotonic {
+            (self.old.cipher.has_key ≡ true)
+                → (result.0 ≡ true)
+                → (self.old.cipher.n < 18446744073709551615)
+                    × (self.new.cipher.n ≡ self.old.cipher.n + 1)
+        }
+        ensures fail_preserves_nonce { result.0 ≡ false → self.new.cipher.n ≡ self.old.cipher.n }
+        ensures frame_bound {
+            result.0 ≡ true → (result.1 ≤ 65535) × (result.1 ≤ length out.new)
+        }
+        ensures keyed_len {
+            (self.old.cipher.has_key ≡ true)
+                → (result.0 ≡ true)
+                → (result.1 ≡ length plaintext.now + 16)
+        }
+        ensures plain_len {
+            (self.old.cipher.has_key ≡ false)
+                → (result.0 ≡ true)
+                → (result.1 ≡ length plaintext.now)
+        }
+    {
+        let hlen = hash_len(self.hash_alg);
+        let (ok, ct_len) = self.cipher.encrypt_with_ad(&self.h[0..hlen], plaintext, out);
+        if !ok {
+            return (false, 0);
+        }
+        self.mix_hash(&out[0..ct_len]);
+        (true, ct_len)
+    }
+
+    /// Noise `DecryptAndHash(ciphertext)` into `out`.
+    /// On failure, zeroizes `out` and leaves transcript hash `h` and nonce `n` unchanged.
+    pub fn decrypt_and_hash(&mut self, ciphertext: &[u8], out: &mut [u8]) -> (bool, usize)
+        ensures out_len { length out.new ≡ length out.old }
+        ensures hash_alg_kept { self.new.hash_alg ≡ self.old.hash_alg }
+        ensures key_flag_kept { self.new.cipher.has_key ≡ self.old.cipher.has_key }
+        ensures fail_zeroed { result.0 ≡ false → specs.AllZero out.new }
+        ensures nonce_strictly_monotonic {
+            (self.old.cipher.has_key ≡ true)
+                → (result.0 ≡ true)
+                → (self.old.cipher.n < 18446744073709551615)
+                    × (self.new.cipher.n ≡ self.old.cipher.n + 1)
+        }
+        ensures fail_preserves_nonce { result.0 ≡ false → self.new.cipher.n ≡ self.old.cipher.n }
+        ensures keyed_len {
+            (self.old.cipher.has_key ≡ true)
+                → (result.0 ≡ true)
+                → (16 ≤ length ciphertext.now)
+                    × (result.1 + 16 ≡ length ciphertext.now)
+                    × (result.1 ≤ length out.new)
+        }
+        ensures plain_len {
+            (self.old.cipher.has_key ≡ false)
+                → (result.0 ≡ true)
+                → (result.1 ≡ length ciphertext.now) × (result.1 ≤ length out.new)
+        }
+    {
+        let hlen = hash_len(self.hash_alg);
+        let (ok, pt_len) = self.cipher.decrypt_with_ad(&self.h[0..hlen], ciphertext, out);
+        if !ok {
+            return (false, 0);
+        }
+        self.mix_hash(ciphertext);
+        (true, pt_len)
+    }
+
+    /// Noise `Split()`: derives transport CipherStates `(c1, c2)` and zeroizes `ck` and handshake cipher key.
+    pub fn split(&mut self) -> (CipherState, CipherState)
+        ensures ck_zeroed { specs.AllZero self.new.ck }
+        ensures cipher_wiped {
+            (specs.AllZero self.new.cipher.k)
+                × (self.new.cipher.has_key ≡ false)
+                × (self.new.cipher.n ≡ 0)
+        }
+        ensures split_ciphers {
+            (result.0.has_key ≡ true)
+                × (result.0.n ≡ 0)
+                × (result.1.has_key ≡ true)
+                × (result.1.n ≡ 0)
+        }
+        ensures hash_alg_kept { self.new.hash_alg ≡ self.old.hash_alg }
+    {
+        let (mut temp_k1, mut temp_k2) = noise_hkdf2(self.hash_alg, &self.ck, &[]);
+        let mut k1 = first_32(&temp_k1);
+        let mut k2 = first_32(&temp_k2);
+        let c1 = CipherState::new(&k1);
+        let c2 = CipherState::new(&k2);
+        zeroize_64(&mut temp_k1);
+        zeroize_64(&mut temp_k2);
+        zeroize_32(&mut k1);
+        zeroize_32(&mut k2);
+        zeroize_64(&mut self.ck);
+        self.cipher.wipe();
+        (c1, c2)
+    }
+
+    /// Zeroizes chaining key `ck` and handshake cipher key without splitting.
+    pub fn wipe(&mut self)
+        ensures {
+            (specs.AllZero self.new.ck)
+                × (specs.AllZero self.new.cipher.k)
+                × (self.new.cipher.has_key ≡ false)
+        }
+    {
+        zeroize_64(&mut self.ck);
+        self.cipher.wipe();
+    }
+}
+
+#[test]
+#[partial]
+fn test_symmetric_state_sha256_sha512_blake3() {
+    // RFC 4231 Test Case 2 for HMAC-SHA512
+    let mac512 = hmac_sha512(b"Jefe", b"what do ya want ", b"for nothing?");
+    assert!(mac512 == [
+        0x16, 0x4b, 0x7a, 0x7b, 0xfc, 0xf8, 0x19, 0xe2,
+        0xe3, 0x95, 0xfb, 0xe7, 0x3b, 0x56, 0xe0, 0xa3,
+        0x87, 0xbd, 0x64, 0x22, 0x2e, 0x83, 0x1f, 0xd6,
+        0x10, 0x27, 0x0c, 0xd7, 0xea, 0x25, 0x05, 0x54,
+        0x97, 0x58, 0xbf, 0x75, 0xc0, 0x5a, 0x99, 0x4a,
+        0x6d, 0x03, 0x4f, 0x65, 0xf8, 0xf0, 0xe6, 0xfd,
+        0xca, 0xea, 0xb1, 0xa3, 0x4d, 0x4a, 0x6b, 0x4b,
+        0x63, 0x6e, 0x07, 0x0a, 0x38, 0xbc, 0xe7, 0x37,
+    ]);
+
+    // SymmetricState split wipes ck and cipher key for all 3 hash algorithms
+    let algs = [HASH_SHA256, HASH_SHA512, HASH_BLAKE3];
+    let mut idx: usize = 0;
+    while idx < 3 {
+        let alg = algs[idx];
+        let mut a = SymmetricState::initialize_symmetric(alg, b"Noise_NN_25519_ChaChaPoly_SHA256");
+        let mut b = SymmetricState::initialize_symmetric(alg, b"Noise_NN_25519_ChaChaPoly_SHA256");
+        a.mix_hash(b"prologue");
+        b.mix_hash(b"prologue");
+        a.mix_key_and_hash(&[0x33u8; 32]);
+        b.mix_key_and_hash(&[0x33u8; 32]);
+
+        let mut ct = [0u8; 64];
+        let mut pt = [0u8; 64];
+        let (ok_e, ct_len) = a.encrypt_and_hash(b"hello symmetric", &mut ct);
+        assert!(ok_e && ct_len == 15 + 16);
+        let (ok_d, pt_len) = b.decrypt_and_hash(&ct[0..ct_len], &mut pt);
+        assert!(ok_d && pt_len == 15 && pt[0..15] == *b"hello symmetric");
+
+        let (mut a1, mut a2) = a.split();
+        let (mut b1, mut b2) = b.split();
+        assert!(a.ck == [0u8; 64] && !a.cipher.has_key() && a.cipher.k == [0u8; 32]);
+        assert!(a1.k == b1.k && a2.k == b2.k);
+        assert!(a.get_handshake_hash() == b.get_handshake_hash());
+
+        let (ok_t1, t1_len) = a1.encrypt_with_ad(&[], b"transport", &mut ct);
+        assert!(ok_t1);
+        let (ok_t2, t2_len) = b1.decrypt_with_ad(&[], &ct[0..t1_len], &mut pt);
+        assert!(ok_t2 && t2_len == 9 && pt[0..9] == *b"transport");
+        idx += 1;
+    }
+}
