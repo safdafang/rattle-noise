@@ -1,0 +1,286 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Reproducible O3 handshake latency and transport throughput benchmarks for rattle-noise.
+
+use std::time::Instant;
+use crypto_x25519::public_key;
+use rattle_noise::handshake::{
+    HandshakeState, PATTERN_IK, PATTERN_IKPSK2, PATTERN_XX, ROLE_INITIATOR, ROLE_RESPONDER,
+    TransportState,
+};
+use rattle_noise::pq::{PQ_PATTERN_NN, PQ_PATTERN_XX, PqHandshakeState};
+use rattle_noise::symmetric::{HASH_BLAKE3, HASH_SHA256};
+
+#[partial]
+#[unconfined]
+fn report_throughput(name: &str, bytes_total: u64, nanos: u128, sink: u8) {
+    let mib_x10 = if nanos > 0 && nanos < 1_000_000_000_000_000 && bytes_total < 1_000_000_000_000 {
+        ((bytes_total as u128) * 10_000_000_000) / (nanos * 1_048_576)
+    } else {
+        0
+    };
+    println!(
+        "{:<34} {:>7}.{} MiB/s   (sink={})",
+        name,
+        mib_x10 / 10,
+        mib_x10 % 10,
+        sink
+    );
+}
+
+#[partial]
+#[unconfined]
+fn report_ops(name: &str, ops: u64, nanos: u128, sink: u8) {
+    let us_x10 = if ops > 0 && ops < 1_000_000_000 {
+        nanos / ((ops as u128) * 100)
+    } else {
+        0
+    };
+    let ops_sec = if nanos > 0 && ops < 1_000_000_000 {
+        ((ops as u128) * 1_000_000_000) / nanos
+    } else {
+        0
+    };
+    println!(
+        "{:<34} {:>7}.{} us/op  ({:>8} ops/s, sink={})",
+        name,
+        us_x10 / 10,
+        us_x10 % 10,
+        ops_sec,
+        sink
+    );
+}
+
+#[partial]
+#[unconfined]
+fn bench_classical_handshake(pattern: u8, hash_alg: u8, msgs: usize, iters: u64) -> (u128, u8) {
+    let init_s = [0x11u8; 32];
+    let init_e = [0x22u8; 32];
+    let resp_s = [0x33u8; 32];
+    let resp_e = [0x44u8; 32];
+    let psk = [0x55u8; 32];
+    let resp_s_pub = public_key(&resp_s);
+    let zero = [0u8; 32];
+
+    let mut wire = [0u8; 256];
+    let mut pt = [0u8; 256];
+    let mut sink: u8 = 0;
+
+    let t0 = Instant::now();
+    let mut n: u64 = 0;
+    while n < iters {
+        let (_, mut init) = HandshakeState::new(
+            pattern, hash_alg, ROLE_INITIATOR, b"bench",
+            &init_s, true, &init_e, true, &resp_s_pub, true, &psk, true,
+        );
+        let (_, mut resp) = HandshakeState::new(
+            pattern, hash_alg, ROLE_RESPONDER, b"bench",
+            &resp_s, true, &resp_e, true, &zero, false, &psk, true,
+        );
+        let (ok0, l0) = init.write_message(&[], &mut wire);
+        if ok0 {
+            let _ = resp.read_message(&wire[0..l0], &mut pt);
+        }
+        let (ok1, l1) = resp.write_message(&[], &mut wire);
+        if ok1 {
+            let _ = init.read_message(&wire[0..l1], &mut pt);
+        }
+        if msgs == 3 {
+            let (ok2, l2) = init.write_message(&[], &mut wire);
+            if ok2 {
+                let _ = resp.read_message(&wire[0..l2], &mut pt);
+            }
+        }
+        let (_, ti) = init.try_into_transport();
+        let (_, tr) = resp.try_into_transport();
+        sink ^= ti.handshake_hash[0] ^ tr.handshake_hash[0];
+        n += 1;
+    }
+    (t0.elapsed().as_nanos(), sink)
+}
+
+#[partial]
+#[unconfined]
+fn bench_pq_handshake(pq_pattern: u8, hash_alg: u8, iters: u64) -> (u128, u8) {
+    let init_s = [0x11u8; 32];
+    let init_e = [0x22u8; 32];
+    let resp_s = [0x33u8; 32];
+    let resp_e = [0x44u8; 32];
+    let d_seed = [0x55u8; 32];
+    let z_seed = [0x66u8; 32];
+    let m_seed = [0x77u8; 32];
+
+    let mut wire = [0u8; 2048];
+    let mut pt = [0u8; 256];
+    let mut sink: u8 = 0;
+
+    let t0 = Instant::now();
+    let mut n: u64 = 0;
+    while n < iters {
+        let (_, mut init) = PqHandshakeState::new_initiator(
+            pq_pattern, hash_alg, b"pq-bench", &init_s, true, &init_e, &d_seed, &z_seed,
+        );
+        let (_, mut resp) = PqHandshakeState::new_responder(
+            pq_pattern, hash_alg, b"pq-bench", &resp_s, true, &resp_e, &m_seed,
+        );
+        let (ok0, l0) = init.write_message(&[], &mut wire);
+        if ok0 {
+            let _ = resp.read_message(&wire[0..l0], &mut pt);
+        }
+        let (ok1, l1) = resp.write_message(&[], &mut wire);
+        if ok1 {
+            let _ = init.read_message(&wire[0..l1], &mut pt);
+        }
+        if pq_pattern == PQ_PATTERN_XX {
+            let (ok2, l2) = init.write_message(&[], &mut wire);
+            if ok2 {
+                let _ = resp.read_message(&wire[0..l2], &mut pt);
+            }
+        }
+        let (_, ti) = init.try_into_transport();
+        let (_, tr) = resp.try_into_transport();
+        sink ^= ti.handshake_hash[0] ^ tr.handshake_hash[0];
+        n += 1;
+    }
+    (t0.elapsed().as_nanos(), sink)
+}
+
+#[partial]
+fn make_transport_pair() -> (TransportState, TransportState) {
+    let init_s = [0x11u8; 32];
+    let init_e = [0x22u8; 32];
+    let resp_s = [0x33u8; 32];
+    let resp_e = [0x44u8; 32];
+    let zero = [0u8; 32];
+    let (_, mut init) = HandshakeState::new(
+        PATTERN_XX, HASH_SHA256, ROLE_INITIATOR, b"",
+        &init_s, true, &init_e, true, &zero, false, &zero, false,
+    );
+    let (_, mut resp) = HandshakeState::new(
+        PATTERN_XX, HASH_SHA256, ROLE_RESPONDER, b"",
+        &resp_s, true, &resp_e, true, &zero, false, &zero, false,
+    );
+    let mut hbuf = [0u8; 256];
+    let mut hpt = [0u8; 256];
+    let (ok0, l0) = init.write_message(&[], &mut hbuf);
+    if ok0 {
+        let _ = resp.read_message(&hbuf[0..l0], &mut hpt);
+    }
+    let (ok1, l1) = resp.write_message(&[], &mut hbuf);
+    if ok1 {
+        let _ = init.read_message(&hbuf[0..l1], &mut hpt);
+    }
+    let (ok2, l2) = init.write_message(&[], &mut hbuf);
+    if ok2 {
+        let _ = resp.read_message(&hbuf[0..l2], &mut hpt);
+    }
+    let (_, ti) = init.try_into_transport();
+    let (_, tr) = resp.try_into_transport();
+    (ti, tr)
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    println!("=== rattle-noise O3 benchmarks ===");
+
+    let hs_iters: u64 = 500;
+    let (ns, s) = bench_classical_handshake(PATTERN_XX, HASH_SHA256, 3, hs_iters);
+    report_ops("Noise_XX (SHA256, both peers)", hs_iters, ns, s);
+
+    let (ns, s) = bench_classical_handshake(PATTERN_XX, HASH_BLAKE3, 3, hs_iters);
+    report_ops("Noise_XX (BLAKE3, both peers)", hs_iters, ns, s);
+
+    let (ns, s) = bench_classical_handshake(PATTERN_IK, HASH_SHA256, 2, hs_iters);
+    report_ops("Noise_IK (SHA256, both peers)", hs_iters, ns, s);
+
+    let (ns, s) = bench_classical_handshake(PATTERN_IKPSK2, HASH_SHA256, 2, hs_iters);
+    report_ops("Noise_IKpsk2 (SHA256, both peers)", hs_iters, ns, s);
+
+    let pq_iters: u64 = 300;
+    let (ns, s) = bench_pq_handshake(PQ_PATTERN_NN, HASH_SHA256, pq_iters);
+    report_ops("PQNoise_NN (MLKEM768+SHA256)", pq_iters, ns, s);
+
+    let (ns, s) = bench_pq_handshake(PQ_PATTERN_XX, HASH_BLAKE3, pq_iters);
+    report_ops("PQNoise_XX (MLKEM768+BLAKE3)", pq_iters, ns, s);
+
+    let mut plain = [0u8; 65519];
+    let mut i: usize = 0;
+    while i < 65519 {
+        plain[i] = ((i * 31 + 7) & 0xff) as u8;
+        i += 1;
+    }
+    let mut ct = [0u8; 65535];
+    let mut dec = [0u8; 65519];
+
+    // 16 KiB transport write
+    {
+        let (mut ti, _) = make_transport_pair();
+        let iters: u64 = 2000;
+        let mut sink: u8 = 0;
+        let t0 = Instant::now();
+        let mut n: u64 = 0;
+        while n < iters {
+            let (ok, clen) = ti.write_message(&plain[0..16384], &mut ct);
+            if ok && clen > 0 {
+                sink ^= ct[clen - 1];
+            }
+            n += 1;
+        }
+        report_throughput("transport write (16 KiB)", iters * 16384, t0.elapsed().as_nanos(), sink);
+    }
+
+    // 16 KiB transport round-trip (write + read)
+    {
+        let (mut ti, mut tr) = make_transport_pair();
+        let iters: u64 = 2000;
+        let mut sink: u8 = 0;
+        let t0 = Instant::now();
+        let mut n: u64 = 0;
+        while n < iters {
+            let (ok_w, clen) = ti.write_message(&plain[0..16384], &mut ct);
+            if ok_w {
+                let (ok_r, plen) = tr.read_message(&ct[0..clen], &mut dec);
+                if ok_r && plen > 0 {
+                    sink ^= dec[plen - 1];
+                }
+            }
+            n += 1;
+        }
+        report_throughput("transport round-trip (16 KiB)", iters * 16384, t0.elapsed().as_nanos(), sink);
+    }
+
+    // Max Noise frame (65,519 bytes payload -> 65,535 bytes frame)
+    {
+        let (mut ti, mut tr) = make_transport_pair();
+        let iters: u64 = 1000;
+        let mut sink: u8 = 0;
+        let t0 = Instant::now();
+        let mut n: u64 = 0;
+        while n < iters {
+            let (ok, clen) = ti.write_message(&plain, &mut ct);
+            if ok && clen > 0 {
+                sink ^= ct[clen - 1];
+            }
+            n += 1;
+        }
+        report_throughput("transport write (65519B max)", iters * 65519, t0.elapsed().as_nanos(), sink);
+
+        let (mut ti2, mut tr2) = make_transport_pair();
+        let _ = tr;
+        let t1 = Instant::now();
+        n = 0;
+        while n < iters {
+            let (ok_w, clen) = ti2.write_message(&plain, &mut ct);
+            if ok_w {
+                let (ok_r, plen) = tr2.read_message(&ct[0..clen], &mut dec);
+                if ok_r && plen > 0 {
+                    sink ^= dec[plen - 1];
+                }
+            }
+            n += 1;
+        }
+        report_throughput("transport round-trip (65519B)", iters * 65519, t1.elapsed().as_nanos(), sink);
+    }
+}
